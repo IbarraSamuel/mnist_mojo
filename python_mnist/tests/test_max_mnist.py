@@ -8,7 +8,6 @@ import unittest
 
 from max.driver import CPU
 from max.dtype import DType
-from max.graph import TensorType
 from max.tensor import Tensor
 import numpy as np
 
@@ -18,8 +17,6 @@ from python_mnist.model import (
     HIDDEN2,
     IMG_PIXELS,
     NUM_CLASSES,
-    MnistEvalWrapper,
-    MnistMLP,
     compile_train_step,
     init_he_state,
     load_mlp_for_inference,

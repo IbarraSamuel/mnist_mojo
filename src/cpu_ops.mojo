@@ -1,6 +1,6 @@
 from std.algorithm import vectorize
 from std.collections import Array
-from std.math import ceildiv, exp, log, max, sqrt
+from std.math import ceildiv, exp, log, sqrt
 from std.memory import unsafe_memcpy
 from std.random import randn
 from std.sys import simd_width_of
@@ -13,12 +13,14 @@ comptime SIMD_4W = 4 * SIMD_W
 comptime PARALLEL_FLOP_THRESHOLD = 500_000
 comptime PARALLEL_ELEM_THRESHOLD = 32_768
 
-comptime EPILOGUE_NONE = 0
-comptime EPILOGUE_BIAS = 1
-comptime EPILOGUE_BIAS_RELU = 2
-comptime EPILOGUE_BIAS_ROW = 3
-comptime EPILOGUE_BIAS_ROW_RELU = 4
-comptime EPILOGUE_RELU_MASK = 5
+
+enum Epilogue:
+    case none
+    case bias
+    case bias_relu
+    case bias_row
+    case bias_row_relu
+    case relu_mask
 
 
 @fieldwise_init
@@ -42,19 +44,16 @@ struct MatrixView[mut: Bool, //, origin: Origin[mut=mut]](
         return self.ptr.unsafe_offset(r * self.cols)
 
     @inline(.always)
-    def load[w: Int = 1](self, r: Int, c: Int) -> SIMD[DType.float32, w]:
+    def load[w: Int = 1](self, r: Int, c: Int) -> SIMD[.float32, w]:
         return self.ptr.unsafe_load[width=w](r * self.cols + c)
 
     @inline(.always)
     def store[
         w: Int = 1
-    ](
-        self: MatrixView[origin=Self.origin],
-        r: Int,
-        c: Int,
-        val: SIMD[DType.float32, w],
-    ) where Self.mut:
-        self.ptr.unsafe_store[width=w](r * self.cols + c, val)
+    ](self, r: Int, c: Int, val: SIMD[.float32, w],) where Self.mut:
+        self.ptr.unsafe_mut_cast[True]().unsafe_store[width=w](
+            r * self.cols + c, val
+        )
 
 
 @fieldwise_init
@@ -93,14 +92,12 @@ struct CPUMatrix(Copyable):
 
         @inline(.always)
         def _zero[w: Int](i: Int) {imm ptr}:
-            ptr.unsafe_store[width=w](i, SIMD[DType.float32, w](0.0))
+            ptr.unsafe_store[width=w](i, SIMD[.float32, w](0.0))
 
         vectorize[SIMD_W](n, _zero)
 
     def init_he(mut self, fan_in: Int):
         """He normal initialization: N(0, sqrt(2 / fan_in))."""
-        from std.math import sqrt
-
         var std_dev = sqrt(2.0 / Float64(fan_in))
         randn(Span(self.data), mean=0.0, standard_deviation=std_dev)
 
@@ -147,35 +144,38 @@ struct CPUMatrix(Copyable):
 
 @inline(.always)
 def _store_nn_tile_row[
-    epilogue: Int, w: Int
+    epilogue: Epilogue, w: Int
 ](
     c_row: MutPointer[Float32, _],
     aux_row: ImmPointer[Float32, _],
     j: Int,
-    acc: SIMD[DType.float32, w],
+    acc: SIMD[.float32, w],
     bias_val: Float32,
 ):
     var res = acc
-    comptime if epilogue == EPILOGUE_BIAS:
-        res = res + bias_val
-    elif epilogue == EPILOGUE_BIAS_RELU:
-        res = max(res + bias_val, SIMD[DType.float32, w](0.0))
-    elif epilogue == EPILOGUE_BIAS_ROW:
-        res = res + aux_row.unsafe_load[width=w](j)
-    elif epilogue == EPILOGUE_BIAS_ROW_RELU:
-        res = max(
-            res + aux_row.unsafe_load[width=w](j),
-            SIMD[DType.float32, w](0.0),
-        )
-    elif epilogue == EPILOGUE_RELU_MASK:
-        var m = aux_row.unsafe_load[width=w](j)
-        res = m.gt(0.0).select(res, SIMD[DType.float32, w](0.0))
+    comptime match epilogue:
+        case .none:
+            pass
+        case .bias:
+            res = res + bias_val
+        case .bias_relu:
+            res = max(res + bias_val, SIMD[.float32, w](0.0))
+        case .bias_row:
+            res = res + aux_row.unsafe_load[width=w](j)
+        case .bias_row_relu:
+            res = max(
+                res + aux_row.unsafe_load[width=w](j),
+                SIMD[.float32, w](0.0),
+            )
+        case .relu_mask:
+            var m = aux_row.unsafe_load[width=w](j)
+            res = m.gt(0.0).select(res, SIMD[.float32, w](0.0))
     c_row.unsafe_store[width=w](j, res)
 
 
 @inline(.always)
 def _matmul_nn_strip4x4[
-    K_s: Int, epilogue: Int
+    K_s: Int, epilogue: Epilogue
 ](
     ap: ImmPointer[Float32, _],
     bp: ImmPointer[Float32, _],
@@ -201,28 +201,28 @@ def _matmul_nn_strip4x4[
     var b1_val = Float32(0.0)
     var b2_val = Float32(0.0)
     var b3_val = Float32(0.0)
-    comptime if epilogue == EPILOGUE_BIAS or epilogue == EPILOGUE_BIAS_RELU:
+    comptime if epilogue == .bias or epilogue == .bias_relu:
         b0_val = bias_p[unsafe_offset=i]
         b1_val = bias_p[unsafe_offset=i + 1]
         b2_val = bias_p[unsafe_offset=i + 2]
         b3_val = bias_p[unsafe_offset=i + 3]
 
-    var c00 = SIMD[DType.float32, SIMD_W](0.0)
-    var c01 = SIMD[DType.float32, SIMD_W](0.0)
-    var c02 = SIMD[DType.float32, SIMD_W](0.0)
-    var c03 = SIMD[DType.float32, SIMD_W](0.0)
-    var c10 = SIMD[DType.float32, SIMD_W](0.0)
-    var c11 = SIMD[DType.float32, SIMD_W](0.0)
-    var c12 = SIMD[DType.float32, SIMD_W](0.0)
-    var c13 = SIMD[DType.float32, SIMD_W](0.0)
-    var c20 = SIMD[DType.float32, SIMD_W](0.0)
-    var c21 = SIMD[DType.float32, SIMD_W](0.0)
-    var c22 = SIMD[DType.float32, SIMD_W](0.0)
-    var c23 = SIMD[DType.float32, SIMD_W](0.0)
-    var c30 = SIMD[DType.float32, SIMD_W](0.0)
-    var c31 = SIMD[DType.float32, SIMD_W](0.0)
-    var c32 = SIMD[DType.float32, SIMD_W](0.0)
-    var c33 = SIMD[DType.float32, SIMD_W](0.0)
+    var c00 = SIMD[.float32, SIMD_W](0.0)
+    var c01 = SIMD[.float32, SIMD_W](0.0)
+    var c02 = SIMD[.float32, SIMD_W](0.0)
+    var c03 = SIMD[.float32, SIMD_W](0.0)
+    var c10 = SIMD[.float32, SIMD_W](0.0)
+    var c11 = SIMD[.float32, SIMD_W](0.0)
+    var c12 = SIMD[.float32, SIMD_W](0.0)
+    var c13 = SIMD[.float32, SIMD_W](0.0)
+    var c20 = SIMD[.float32, SIMD_W](0.0)
+    var c21 = SIMD[.float32, SIMD_W](0.0)
+    var c22 = SIMD[.float32, SIMD_W](0.0)
+    var c23 = SIMD[.float32, SIMD_W](0.0)
+    var c30 = SIMD[.float32, SIMD_W](0.0)
+    var c31 = SIMD[.float32, SIMD_W](0.0)
+    var c32 = SIMD[.float32, SIMD_W](0.0)
+    var c33 = SIMD[.float32, SIMD_W](0.0)
 
     comptime if K_s > 0 and K_s <= 16:
         comptime for k in range(K_s):
@@ -231,10 +231,10 @@ def _matmul_nn_strip4x4[
             var bv1 = bk.unsafe_load[width=SIMD_W](SIMD_W)
             var bv2 = bk.unsafe_load[width=SIMD_W](2 * SIMD_W)
             var bv3 = bk.unsafe_load[width=SIMD_W](3 * SIMD_W)
-            var a0 = SIMD[DType.float32, SIMD_W](a0p[unsafe_offset=k])
-            var a1 = SIMD[DType.float32, SIMD_W](a1p[unsafe_offset=k])
-            var a2 = SIMD[DType.float32, SIMD_W](a2p[unsafe_offset=k])
-            var a3 = SIMD[DType.float32, SIMD_W](a3p[unsafe_offset=k])
+            var a0 = SIMD[.float32, SIMD_W](a0p[unsafe_offset=k])
+            var a1 = SIMD[.float32, SIMD_W](a1p[unsafe_offset=k])
+            var a2 = SIMD[.float32, SIMD_W](a2p[unsafe_offset=k])
+            var a3 = SIMD[.float32, SIMD_W](a3p[unsafe_offset=k])
             c00 = a0.fma(bv0, c00)
             c01 = a0.fma(bv1, c01)
             c02 = a0.fma(bv2, c02)
@@ -258,10 +258,10 @@ def _matmul_nn_strip4x4[
             var bv1 = bk.unsafe_load[width=SIMD_W](SIMD_W)
             var bv2 = bk.unsafe_load[width=SIMD_W](2 * SIMD_W)
             var bv3 = bk.unsafe_load[width=SIMD_W](3 * SIMD_W)
-            var a0 = SIMD[DType.float32, SIMD_W](a0p[unsafe_offset=k])
-            var a1 = SIMD[DType.float32, SIMD_W](a1p[unsafe_offset=k])
-            var a2 = SIMD[DType.float32, SIMD_W](a2p[unsafe_offset=k])
-            var a3 = SIMD[DType.float32, SIMD_W](a3p[unsafe_offset=k])
+            var a0 = SIMD[.float32, SIMD_W](a0p[unsafe_offset=k])
+            var a1 = SIMD[.float32, SIMD_W](a1p[unsafe_offset=k])
+            var a2 = SIMD[.float32, SIMD_W](a2p[unsafe_offset=k])
+            var a3 = SIMD[.float32, SIMD_W](a3p[unsafe_offset=k])
             c00 = a0.fma(bv0, c00)
             c01 = a0.fma(bv1, c01)
             c02 = a0.fma(bv2, c02)
@@ -279,21 +279,15 @@ def _matmul_nn_strip4x4[
             c32 = a3.fma(bv2, c32)
             c33 = a3.fma(bv3, c33)
 
-    var aux0 = (
-        bias_p.unsafe_offset(i * N) if epilogue
-        == EPILOGUE_RELU_MASK else bias_p
-    )
+    var aux0 = bias_p.unsafe_offset(i * N) if epilogue == .relu_mask else bias_p
     var aux1 = (
-        bias_p.unsafe_offset((i + 1) * N) if epilogue
-        == EPILOGUE_RELU_MASK else bias_p
+        bias_p.unsafe_offset((i + 1) * N) if epilogue == .relu_mask else bias_p
     )
     var aux2 = (
-        bias_p.unsafe_offset((i + 2) * N) if epilogue
-        == EPILOGUE_RELU_MASK else bias_p
+        bias_p.unsafe_offset((i + 2) * N) if epilogue == .relu_mask else bias_p
     )
     var aux3 = (
-        bias_p.unsafe_offset((i + 3) * N) if epilogue
-        == EPILOGUE_RELU_MASK else bias_p
+        bias_p.unsafe_offset((i + 3) * N) if epilogue == .relu_mask else bias_p
     )
 
     _store_nn_tile_row[epilogue, SIMD_W](c0p, aux0, j, c00, b0_val)
@@ -316,7 +310,7 @@ def _matmul_nn_strip4x4[
 
 @inline(.always)
 def _matmul_nn_row4[
-    M_s: Int, N_s: Int, K_s: Int, epilogue: Int
+    M_s: Int, N_s: Int, K_s: Int, epilogue: Epilogue
 ](
     ap: ImmPointer[Float32, _],
     bp: ImmPointer[Float32, _],
@@ -336,28 +330,22 @@ def _matmul_nn_row4[
     var c1p = cp.unsafe_offset((i + 1) * N)
     var c2p = cp.unsafe_offset((i + 2) * N)
     var c3p = cp.unsafe_offset((i + 3) * N)
-    var aux0 = (
-        bias_p.unsafe_offset(i * N) if epilogue
-        == EPILOGUE_RELU_MASK else bias_p
-    )
+    var aux0 = bias_p.unsafe_offset(i * N) if epilogue == .relu_mask else bias_p
     var aux1 = (
-        bias_p.unsafe_offset((i + 1) * N) if epilogue
-        == EPILOGUE_RELU_MASK else bias_p
+        bias_p.unsafe_offset((i + 1) * N) if epilogue == .relu_mask else bias_p
     )
     var aux2 = (
-        bias_p.unsafe_offset((i + 2) * N) if epilogue
-        == EPILOGUE_RELU_MASK else bias_p
+        bias_p.unsafe_offset((i + 2) * N) if epilogue == .relu_mask else bias_p
     )
     var aux3 = (
-        bias_p.unsafe_offset((i + 3) * N) if epilogue
-        == EPILOGUE_RELU_MASK else bias_p
+        bias_p.unsafe_offset((i + 3) * N) if epilogue == .relu_mask else bias_p
     )
 
     var b0_val = Float32(0.0)
     var b1_val = Float32(0.0)
     var b2_val = Float32(0.0)
     var b3_val = Float32(0.0)
-    comptime if epilogue == EPILOGUE_BIAS or epilogue == EPILOGUE_BIAS_RELU:
+    comptime if epilogue == .bias or epilogue == .bias_relu:
         b0_val = bias_p[unsafe_offset=i]
         b1_val = bias_p[unsafe_offset=i + 1]
         b2_val = bias_p[unsafe_offset=i + 2]
@@ -374,22 +362,22 @@ def _matmul_nn_row4[
             j += SIMD_4W
 
     while j < n_vec2_end:
-        var c00 = SIMD[DType.float32, SIMD_W](0.0)
-        var c01 = SIMD[DType.float32, SIMD_W](0.0)
-        var c10 = SIMD[DType.float32, SIMD_W](0.0)
-        var c11 = SIMD[DType.float32, SIMD_W](0.0)
-        var c20 = SIMD[DType.float32, SIMD_W](0.0)
-        var c21 = SIMD[DType.float32, SIMD_W](0.0)
-        var c30 = SIMD[DType.float32, SIMD_W](0.0)
-        var c31 = SIMD[DType.float32, SIMD_W](0.0)
+        var c00 = SIMD[.float32, SIMD_W](0.0)
+        var c01 = SIMD[.float32, SIMD_W](0.0)
+        var c10 = SIMD[.float32, SIMD_W](0.0)
+        var c11 = SIMD[.float32, SIMD_W](0.0)
+        var c20 = SIMD[.float32, SIMD_W](0.0)
+        var c21 = SIMD[.float32, SIMD_W](0.0)
+        var c30 = SIMD[.float32, SIMD_W](0.0)
+        var c31 = SIMD[.float32, SIMD_W](0.0)
 
         for k in range(K):
             var bv0 = bp.unsafe_load[width=SIMD_W](k * N + j)
             var bv1 = bp.unsafe_load[width=SIMD_W](k * N + j + SIMD_W)
-            var a0 = SIMD[DType.float32, SIMD_W](a0p[unsafe_offset=k])
-            var a1 = SIMD[DType.float32, SIMD_W](a1p[unsafe_offset=k])
-            var a2 = SIMD[DType.float32, SIMD_W](a2p[unsafe_offset=k])
-            var a3 = SIMD[DType.float32, SIMD_W](a3p[unsafe_offset=k])
+            var a0 = SIMD[.float32, SIMD_W](a0p[unsafe_offset=k])
+            var a1 = SIMD[.float32, SIMD_W](a1p[unsafe_offset=k])
+            var a2 = SIMD[.float32, SIMD_W](a2p[unsafe_offset=k])
+            var a3 = SIMD[.float32, SIMD_W](a3p[unsafe_offset=k])
             c00 = a0.fma(bv0, c00)
             c01 = a0.fma(bv1, c01)
             c10 = a1.fma(bv0, c10)
@@ -411,25 +399,17 @@ def _matmul_nn_row4[
 
     comptime if N_s < 0 or (N_s % SIMD_2W) >= SIMD_W:
         while j < n_vec_end:
-            var c0 = SIMD[DType.float32, SIMD_W](0.0)
-            var c1 = SIMD[DType.float32, SIMD_W](0.0)
-            var c2 = SIMD[DType.float32, SIMD_W](0.0)
-            var c3 = SIMD[DType.float32, SIMD_W](0.0)
+            var c0 = SIMD[.float32, SIMD_W](0.0)
+            var c1 = SIMD[.float32, SIMD_W](0.0)
+            var c2 = SIMD[.float32, SIMD_W](0.0)
+            var c3 = SIMD[.float32, SIMD_W](0.0)
 
             for k in range(K):
                 var bv = bp.unsafe_load[width=SIMD_W](k * N + j)
-                c0 = SIMD[DType.float32, SIMD_W](a0p[unsafe_offset=k]).fma(
-                    bv, c0
-                )
-                c1 = SIMD[DType.float32, SIMD_W](a1p[unsafe_offset=k]).fma(
-                    bv, c1
-                )
-                c2 = SIMD[DType.float32, SIMD_W](a2p[unsafe_offset=k]).fma(
-                    bv, c2
-                )
-                c3 = SIMD[DType.float32, SIMD_W](a3p[unsafe_offset=k]).fma(
-                    bv, c3
-                )
+                c0 = SIMD[.float32, SIMD_W](a0p[unsafe_offset=k]).fma(bv, c0)
+                c1 = SIMD[.float32, SIMD_W](a1p[unsafe_offset=k]).fma(bv, c1)
+                c2 = SIMD[.float32, SIMD_W](a2p[unsafe_offset=k]).fma(bv, c2)
+                c3 = SIMD[.float32, SIMD_W](a3p[unsafe_offset=k]).fma(bv, c3)
 
             _store_nn_tile_row[epilogue, SIMD_W](c0p, aux0, j, c0, b0_val)
             _store_nn_tile_row[epilogue, SIMD_W](c1p, aux1, j, c1, b1_val)
@@ -458,7 +438,7 @@ def _matmul_nn_row4[
 
 @inline(.always)
 def _matmul_nn_row1[
-    N_s: Int, epilogue: Int
+    N_s: Int, epilogue: Epilogue
 ](
     ap: ImmPointer[Float32, _],
     bp: ImmPointer[Float32, _],
@@ -472,11 +452,10 @@ def _matmul_nn_row1[
     var a_row = ap.unsafe_offset(i * K)
     var c_row = cp.unsafe_offset(i * N)
     var aux_row = (
-        bias_p.unsafe_offset(i * N) if epilogue
-        == EPILOGUE_RELU_MASK else bias_p
+        bias_p.unsafe_offset(i * N) if epilogue == .relu_mask else bias_p
     )
     var b_val = Float32(0.0)
-    comptime if epilogue == EPILOGUE_BIAS or epilogue == EPILOGUE_BIAS_RELU:
+    comptime if epilogue == .bias or epilogue == .bias_relu:
         b_val = bias_p[unsafe_offset=i]
 
     var n_vec4_end = (N // SIMD_4W) * SIMD_4W
@@ -486,10 +465,10 @@ def _matmul_nn_row1[
     var j = 0
     comptime if SIMD_W <= 4:
         while j < n_vec4_end:
-            var c0 = SIMD[DType.float32, SIMD_W](0.0)
-            var c1 = SIMD[DType.float32, SIMD_W](0.0)
-            var c2 = SIMD[DType.float32, SIMD_W](0.0)
-            var c3 = SIMD[DType.float32, SIMD_W](0.0)
+            var c0 = SIMD[.float32, SIMD_W](0.0)
+            var c1 = SIMD[.float32, SIMD_W](0.0)
+            var c2 = SIMD[.float32, SIMD_W](0.0)
+            var c3 = SIMD[.float32, SIMD_W](0.0)
 
             for k in range(K):
                 var bk = bp.unsafe_offset(k * N + j)
@@ -497,7 +476,7 @@ def _matmul_nn_row1[
                 var bv1 = bk.unsafe_load[width=SIMD_W](SIMD_W)
                 var bv2 = bk.unsafe_load[width=SIMD_W](2 * SIMD_W)
                 var bv3 = bk.unsafe_load[width=SIMD_W](3 * SIMD_W)
-                var av = SIMD[DType.float32, SIMD_W](a_row[unsafe_offset=k])
+                var av = SIMD[.float32, SIMD_W](a_row[unsafe_offset=k])
                 c0 = av.fma(bv0, c0)
                 c1 = av.fma(bv1, c1)
                 c2 = av.fma(bv2, c2)
@@ -516,12 +495,12 @@ def _matmul_nn_row1[
             j += SIMD_4W
 
     while j < n_vec2_end:
-        var c0 = SIMD[DType.float32, SIMD_W](0.0)
-        var c1 = SIMD[DType.float32, SIMD_W](0.0)
+        var c0 = SIMD[.float32, SIMD_W](0.0)
+        var c1 = SIMD[.float32, SIMD_W](0.0)
         for k in range(K):
             var bv0 = bp.unsafe_load[width=SIMD_W](k * N + j)
             var bv1 = bp.unsafe_load[width=SIMD_W](k * N + j + SIMD_W)
-            var av = SIMD[DType.float32, SIMD_W](a_row[unsafe_offset=k])
+            var av = SIMD[.float32, SIMD_W](a_row[unsafe_offset=k])
             c0 = av.fma(bv0, c0)
             c1 = av.fma(bv1, c1)
         _store_nn_tile_row[epilogue, SIMD_W](c_row, aux_row, j, c0, b_val)
@@ -532,12 +511,10 @@ def _matmul_nn_row1[
 
     comptime if N_s < 0 or (N_s % SIMD_2W) >= SIMD_W:
         while j < n_vec_end:
-            var c0 = SIMD[DType.float32, SIMD_W](0.0)
+            var c0 = SIMD[.float32, SIMD_W](0.0)
             for k in range(K):
                 var bv = bp.unsafe_load[width=SIMD_W](k * N + j)
-                c0 = SIMD[DType.float32, SIMD_W](a_row[unsafe_offset=k]).fma(
-                    bv, c0
-                )
+                c0 = SIMD[.float32, SIMD_W](a_row[unsafe_offset=k]).fma(bv, c0)
             _store_nn_tile_row[epilogue, SIMD_W](c_row, aux_row, j, c0, b_val)
             j += SIMD_W
 
@@ -552,7 +529,7 @@ def _matmul_nn_row1[
 
 @inline(.always)
 def _matmul_nn_matvec[
-    epilogue: Int
+    epilogue: Epilogue
 ](
     ap: ImmPointer[Float32, _],
     bp: ImmPointer[Float32, _],
@@ -573,10 +550,10 @@ def _matmul_nn_matvec[
         var a2p = ap.unsafe_offset((i + 2) * K)
         var a3p = ap.unsafe_offset((i + 3) * K)
 
-        var acc0 = SIMD[DType.float32, SIMD_W](0.0)
-        var acc1 = SIMD[DType.float32, SIMD_W](0.0)
-        var acc2 = SIMD[DType.float32, SIMD_W](0.0)
-        var acc3 = SIMD[DType.float32, SIMD_W](0.0)
+        var acc0 = SIMD[.float32, SIMD_W](0.0)
+        var acc1 = SIMD[.float32, SIMD_W](0.0)
+        var acc2 = SIMD[.float32, SIMD_W](0.0)
+        var acc3 = SIMD[.float32, SIMD_W](0.0)
 
         var k = 0
         while k < k_vec_end:
@@ -600,16 +577,19 @@ def _matmul_nn_matvec[
             s3 += a3p[unsafe_offset=k] * bv
             k += 1
 
-        comptime if epilogue == EPILOGUE_BIAS:
-            s0 += bias_p[unsafe_offset=i]
-            s1 += bias_p[unsafe_offset=i + 1]
-            s2 += bias_p[unsafe_offset=i + 2]
-            s3 += bias_p[unsafe_offset=i + 3]
-        elif epilogue == EPILOGUE_BIAS_RELU:
-            s0 = max(s0 + bias_p[unsafe_offset=i], Float32(0.0))
-            s1 = max(s1 + bias_p[unsafe_offset=i + 1], Float32(0.0))
-            s2 = max(s2 + bias_p[unsafe_offset=i + 2], Float32(0.0))
-            s3 = max(s3 + bias_p[unsafe_offset=i + 3], Float32(0.0))
+        comptime match epilogue:
+            case .bias:
+                s0 += bias_p[unsafe_offset=i]
+                s1 += bias_p[unsafe_offset=i + 1]
+                s2 += bias_p[unsafe_offset=i + 2]
+                s3 += bias_p[unsafe_offset=i + 3]
+            case .bias_relu:
+                s0 = max(s0 + bias_p[unsafe_offset=i], Float32(0.0))
+                s1 = max(s1 + bias_p[unsafe_offset=i + 1], Float32(0.0))
+                s2 = max(s2 + bias_p[unsafe_offset=i + 2], Float32(0.0))
+                s3 = max(s3 + bias_p[unsafe_offset=i + 3], Float32(0.0))
+            case _:
+                pass
 
         cp[unsafe_offset=i] = s0
         cp[unsafe_offset=i + 1] = s1
@@ -619,7 +599,7 @@ def _matmul_nn_matvec[
 
     while i < M:
         var a_row = ap.unsafe_offset(i * K)
-        var acc = SIMD[DType.float32, SIMD_W](0.0)
+        var acc = SIMD[.float32, SIMD_W](0.0)
         var k = 0
         while k < k_vec_end:
             acc = a_row.unsafe_load[width=SIMD_W](k).fma(
@@ -630,17 +610,20 @@ def _matmul_nn_matvec[
         while k < K:
             s += a_row[unsafe_offset=k] * bp[unsafe_offset=k]
             k += 1
-        comptime if epilogue == EPILOGUE_BIAS:
-            s += bias_p[unsafe_offset=i]
-        elif epilogue == EPILOGUE_BIAS_RELU:
-            s = max(s + bias_p[unsafe_offset=i], Float32(0.0))
+        comptime match epilogue:
+            case .bias:
+                s += bias_p[unsafe_offset=i]
+            case .bias_relu:
+                s = max(s + bias_p[unsafe_offset=i], Float32(0.0))
+            case _:
+                pass
         cp[unsafe_offset=i] = s
         i += 1
 
 
 @inline(.always)
 def _matmul_nn_impl[
-    M_s: Int = -1, N_s: Int = -1, K_s: Int = -1, epilogue: Int = EPILOGUE_NONE
+    M_s: Int = -1, N_s: Int = -1, K_s: Int = -1, epilogue: Epilogue = .none
 ](
     ap: ImmPointer[Float32, _],
     bp: ImmPointer[Float32, _],
@@ -734,7 +717,7 @@ def _matmul_nn_impl[
 
 @inline(.always)
 def _matmul_nt_row4[
-    K_s: Int, has_scale: Bool, epilogue: Int = EPILOGUE_NONE
+    K_s: Int, has_scale: Bool, epilogue: Epilogue = .none
 ](
     ap: ImmPointer[Float32, _],
     bp: ImmPointer[Float32, _],
@@ -766,22 +749,22 @@ def _matmul_nt_row4[
         var b2p = bp.unsafe_offset((j + 2) * K)
         var b3p = bp.unsafe_offset((j + 3) * K)
 
-        var v00 = SIMD[DType.float32, SIMD_W](0.0)
-        var v01 = SIMD[DType.float32, SIMD_W](0.0)
-        var v02 = SIMD[DType.float32, SIMD_W](0.0)
-        var v03 = SIMD[DType.float32, SIMD_W](0.0)
-        var v10 = SIMD[DType.float32, SIMD_W](0.0)
-        var v11 = SIMD[DType.float32, SIMD_W](0.0)
-        var v12 = SIMD[DType.float32, SIMD_W](0.0)
-        var v13 = SIMD[DType.float32, SIMD_W](0.0)
-        var v20 = SIMD[DType.float32, SIMD_W](0.0)
-        var v21 = SIMD[DType.float32, SIMD_W](0.0)
-        var v22 = SIMD[DType.float32, SIMD_W](0.0)
-        var v23 = SIMD[DType.float32, SIMD_W](0.0)
-        var v30 = SIMD[DType.float32, SIMD_W](0.0)
-        var v31 = SIMD[DType.float32, SIMD_W](0.0)
-        var v32 = SIMD[DType.float32, SIMD_W](0.0)
-        var v33 = SIMD[DType.float32, SIMD_W](0.0)
+        var v00 = SIMD[.float32, SIMD_W](0.0)
+        var v01 = SIMD[.float32, SIMD_W](0.0)
+        var v02 = SIMD[.float32, SIMD_W](0.0)
+        var v03 = SIMD[.float32, SIMD_W](0.0)
+        var v10 = SIMD[.float32, SIMD_W](0.0)
+        var v11 = SIMD[.float32, SIMD_W](0.0)
+        var v12 = SIMD[.float32, SIMD_W](0.0)
+        var v13 = SIMD[.float32, SIMD_W](0.0)
+        var v20 = SIMD[.float32, SIMD_W](0.0)
+        var v21 = SIMD[.float32, SIMD_W](0.0)
+        var v22 = SIMD[.float32, SIMD_W](0.0)
+        var v23 = SIMD[.float32, SIMD_W](0.0)
+        var v30 = SIMD[.float32, SIMD_W](0.0)
+        var v31 = SIMD[.float32, SIMD_W](0.0)
+        var v32 = SIMD[.float32, SIMD_W](0.0)
+        var v33 = SIMD[.float32, SIMD_W](0.0)
 
         var k = 0
         while k < k_vec_end:
@@ -875,12 +858,12 @@ def _matmul_nt_row4[
             s32 *= scale
             s33 *= scale
 
-        comptime if epilogue == EPILOGUE_BIAS_ROW:
+        comptime if epilogue == .bias_row:
             var bv = bias_p.unsafe_load[width=4](j)
-            var r0 = SIMD[DType.float32, 4](s00, s01, s02, s03) + bv
-            var r1 = SIMD[DType.float32, 4](s10, s11, s12, s13) + bv
-            var r2 = SIMD[DType.float32, 4](s20, s21, s22, s23) + bv
-            var r3 = SIMD[DType.float32, 4](s30, s31, s32, s33) + bv
+            var r0 = SIMD[.float32, 4](s00, s01, s02, s03) + bv
+            var r1 = SIMD[.float32, 4](s10, s11, s12, s13) + bv
+            var r2 = SIMD[.float32, 4](s20, s21, s22, s23) + bv
+            var r3 = SIMD[.float32, 4](s30, s31, s32, s33) + bv
             c0p.unsafe_store[width=4](j, r0)
             c1p.unsafe_store[width=4](j, r1)
             c2p.unsafe_store[width=4](j, r2)
@@ -906,10 +889,10 @@ def _matmul_nt_row4[
 
     while j < N:
         var b_row = bp.unsafe_offset(j * K)
-        var v0 = SIMD[DType.float32, SIMD_W](0.0)
-        var v1 = SIMD[DType.float32, SIMD_W](0.0)
-        var v2 = SIMD[DType.float32, SIMD_W](0.0)
-        var v3 = SIMD[DType.float32, SIMD_W](0.0)
+        var v0 = SIMD[.float32, SIMD_W](0.0)
+        var v1 = SIMD[.float32, SIMD_W](0.0)
+        var v2 = SIMD[.float32, SIMD_W](0.0)
+        var v3 = SIMD[.float32, SIMD_W](0.0)
         var k = 0
         while k < k_vec_end:
             var bv = b_row.unsafe_load[width=SIMD_W](k)
@@ -935,7 +918,7 @@ def _matmul_nt_row4[
             s1 *= scale
             s2 *= scale
             s3 *= scale
-        comptime if epilogue == EPILOGUE_BIAS_ROW:
+        comptime if epilogue == .bias_row:
             var bv_j = bias_p[unsafe_offset=j]
             s0 += bv_j
             s1 += bv_j
@@ -950,7 +933,7 @@ def _matmul_nt_row4[
 
 @inline(.always)
 def _matmul_nt_row1[
-    K_s: Int, has_scale: Bool, epilogue: Int = EPILOGUE_NONE
+    K_s: Int, has_scale: Bool, epilogue: Epilogue = .none
 ](
     ap: ImmPointer[Float32, _],
     bp: ImmPointer[Float32, _],
@@ -966,7 +949,7 @@ def _matmul_nt_row1[
     var k_vec_end = (K // SIMD_W) * SIMD_W
     for j in range(N):
         var b_row = bp.unsafe_offset(j * K)
-        var acc = SIMD[DType.float32, SIMD_W](0.0)
+        var acc = SIMD[.float32, SIMD_W](0.0)
         var k = 0
         while k < k_vec_end:
             acc = a_row.unsafe_load[width=SIMD_W](k).fma(
@@ -980,7 +963,7 @@ def _matmul_nt_row1[
                 k += 1
         comptime if has_scale:
             s *= scale
-        comptime if epilogue == EPILOGUE_BIAS_ROW:
+        comptime if epilogue == .bias_row:
             s += bias_p[unsafe_offset=j]
         c_row[unsafe_offset=j] = s
 
@@ -991,7 +974,7 @@ def _matmul_nt_impl[
     N_s: Int = -1,
     K_s: Int = -1,
     has_scale: Bool = False,
-    epilogue: Int = EPILOGUE_NONE,
+    epilogue: Epilogue = .none,
 ](
     ap: ImmPointer[Float32, _],
     bp: ImmPointer[Float32, _],
@@ -1043,7 +1026,7 @@ def _store_tn_tile_row[
     c_row: MutPointer[Float32, _],
     mask_row: ImmPointer[Float32, _],
     j: Int,
-    acc: SIMD[DType.float32, w],
+    acc: SIMD[.float32, w],
     scale: Float32 = 1.0,
 ):
     var res = acc
@@ -1051,7 +1034,7 @@ def _store_tn_tile_row[
         res = res * scale
     comptime if has_relu_mask:
         var m = mask_row.unsafe_load[width=w](j)
-        res = m.gt(0.0).select(res, SIMD[DType.float32, w](0.0))
+        res = m.gt(0.0).select(res, SIMD[.float32, w](0.0))
     c_row.unsafe_store[width=w](j, res)
 
 
@@ -1080,22 +1063,22 @@ def _matmul_tn_strip4x4[
     var m2p = mask_p.unsafe_offset((i + 2) * N)
     var m3p = mask_p.unsafe_offset((i + 3) * N)
 
-    var c00 = SIMD[DType.float32, SIMD_W](0.0)
-    var c01 = SIMD[DType.float32, SIMD_W](0.0)
-    var c02 = SIMD[DType.float32, SIMD_W](0.0)
-    var c03 = SIMD[DType.float32, SIMD_W](0.0)
-    var c10 = SIMD[DType.float32, SIMD_W](0.0)
-    var c11 = SIMD[DType.float32, SIMD_W](0.0)
-    var c12 = SIMD[DType.float32, SIMD_W](0.0)
-    var c13 = SIMD[DType.float32, SIMD_W](0.0)
-    var c20 = SIMD[DType.float32, SIMD_W](0.0)
-    var c21 = SIMD[DType.float32, SIMD_W](0.0)
-    var c22 = SIMD[DType.float32, SIMD_W](0.0)
-    var c23 = SIMD[DType.float32, SIMD_W](0.0)
-    var c30 = SIMD[DType.float32, SIMD_W](0.0)
-    var c31 = SIMD[DType.float32, SIMD_W](0.0)
-    var c32 = SIMD[DType.float32, SIMD_W](0.0)
-    var c33 = SIMD[DType.float32, SIMD_W](0.0)
+    var c00 = SIMD[.float32, SIMD_W](0.0)
+    var c01 = SIMD[.float32, SIMD_W](0.0)
+    var c02 = SIMD[.float32, SIMD_W](0.0)
+    var c03 = SIMD[.float32, SIMD_W](0.0)
+    var c10 = SIMD[.float32, SIMD_W](0.0)
+    var c11 = SIMD[.float32, SIMD_W](0.0)
+    var c12 = SIMD[.float32, SIMD_W](0.0)
+    var c13 = SIMD[.float32, SIMD_W](0.0)
+    var c20 = SIMD[.float32, SIMD_W](0.0)
+    var c21 = SIMD[.float32, SIMD_W](0.0)
+    var c22 = SIMD[.float32, SIMD_W](0.0)
+    var c23 = SIMD[.float32, SIMD_W](0.0)
+    var c30 = SIMD[.float32, SIMD_W](0.0)
+    var c31 = SIMD[.float32, SIMD_W](0.0)
+    var c32 = SIMD[.float32, SIMD_W](0.0)
+    var c33 = SIMD[.float32, SIMD_W](0.0)
 
     comptime if K_s > 0 and K_s <= 16:
         comptime for k in range(K_s):
@@ -1105,10 +1088,10 @@ def _matmul_tn_strip4x4[
             var bv2 = bk.unsafe_load[width=SIMD_W](2 * SIMD_W)
             var bv3 = bk.unsafe_load[width=SIMD_W](3 * SIMD_W)
             var av = ap.unsafe_load[width=4](k * M + i)
-            var a0 = SIMD[DType.float32, SIMD_W](av[0])
-            var a1 = SIMD[DType.float32, SIMD_W](av[1])
-            var a2 = SIMD[DType.float32, SIMD_W](av[2])
-            var a3 = SIMD[DType.float32, SIMD_W](av[3])
+            var a0 = SIMD[.float32, SIMD_W](av[0])
+            var a1 = SIMD[.float32, SIMD_W](av[1])
+            var a2 = SIMD[.float32, SIMD_W](av[2])
+            var a3 = SIMD[.float32, SIMD_W](av[3])
             c00 = a0.fma(bv0, c00)
             c01 = a0.fma(bv1, c01)
             c02 = a0.fma(bv2, c02)
@@ -1133,10 +1116,10 @@ def _matmul_tn_strip4x4[
             var bv2 = bk.unsafe_load[width=SIMD_W](2 * SIMD_W)
             var bv3 = bk.unsafe_load[width=SIMD_W](3 * SIMD_W)
             var av = ap.unsafe_load[width=4](k * M + i)
-            var a0 = SIMD[DType.float32, SIMD_W](av[0])
-            var a1 = SIMD[DType.float32, SIMD_W](av[1])
-            var a2 = SIMD[DType.float32, SIMD_W](av[2])
-            var a3 = SIMD[DType.float32, SIMD_W](av[3])
+            var a0 = SIMD[.float32, SIMD_W](av[0])
+            var a1 = SIMD[.float32, SIMD_W](av[1])
+            var a2 = SIMD[.float32, SIMD_W](av[2])
+            var a3 = SIMD[.float32, SIMD_W](av[3])
             c00 = a0.fma(bv0, c00)
             c01 = a0.fma(bv1, c01)
             c02 = a0.fma(bv2, c02)
@@ -1242,24 +1225,24 @@ def _matmul_tn_row4[
             j += SIMD_4W
 
     while j < n_vec2_end:
-        var c00 = SIMD[DType.float32, SIMD_W](0.0)
-        var c01 = SIMD[DType.float32, SIMD_W](0.0)
-        var c10 = SIMD[DType.float32, SIMD_W](0.0)
-        var c11 = SIMD[DType.float32, SIMD_W](0.0)
-        var c20 = SIMD[DType.float32, SIMD_W](0.0)
-        var c21 = SIMD[DType.float32, SIMD_W](0.0)
-        var c30 = SIMD[DType.float32, SIMD_W](0.0)
-        var c31 = SIMD[DType.float32, SIMD_W](0.0)
+        var c00 = SIMD[.float32, SIMD_W](0.0)
+        var c01 = SIMD[.float32, SIMD_W](0.0)
+        var c10 = SIMD[.float32, SIMD_W](0.0)
+        var c11 = SIMD[.float32, SIMD_W](0.0)
+        var c20 = SIMD[.float32, SIMD_W](0.0)
+        var c21 = SIMD[.float32, SIMD_W](0.0)
+        var c30 = SIMD[.float32, SIMD_W](0.0)
+        var c31 = SIMD[.float32, SIMD_W](0.0)
 
         comptime if K_s > 0 and K_s <= 16:
             comptime for k in range(K_s):
                 var bv0 = bp.unsafe_load[width=SIMD_W](k * N + j)
                 var bv1 = bp.unsafe_load[width=SIMD_W](k * N + j + SIMD_W)
                 var av = ap.unsafe_load[width=4](k * M + i)
-                var a0 = SIMD[DType.float32, SIMD_W](av[0])
-                var a1 = SIMD[DType.float32, SIMD_W](av[1])
-                var a2 = SIMD[DType.float32, SIMD_W](av[2])
-                var a3 = SIMD[DType.float32, SIMD_W](av[3])
+                var a0 = SIMD[.float32, SIMD_W](av[0])
+                var a1 = SIMD[.float32, SIMD_W](av[1])
+                var a2 = SIMD[.float32, SIMD_W](av[2])
+                var a3 = SIMD[.float32, SIMD_W](av[3])
                 c00 = a0.fma(bv0, c00)
                 c01 = a0.fma(bv1, c01)
                 c10 = a1.fma(bv0, c10)
@@ -1273,10 +1256,10 @@ def _matmul_tn_row4[
                 var bv0 = bp.unsafe_load[width=SIMD_W](k * N + j)
                 var bv1 = bp.unsafe_load[width=SIMD_W](k * N + j + SIMD_W)
                 var av = ap.unsafe_load[width=4](k * M + i)
-                var a0 = SIMD[DType.float32, SIMD_W](av[0])
-                var a1 = SIMD[DType.float32, SIMD_W](av[1])
-                var a2 = SIMD[DType.float32, SIMD_W](av[2])
-                var a3 = SIMD[DType.float32, SIMD_W](av[3])
+                var a0 = SIMD[.float32, SIMD_W](av[0])
+                var a1 = SIMD[.float32, SIMD_W](av[1])
+                var a2 = SIMD[.float32, SIMD_W](av[2])
+                var a3 = SIMD[.float32, SIMD_W](av[3])
                 c00 = a0.fma(bv0, c00)
                 c01 = a0.fma(bv1, c01)
                 c10 = a1.fma(bv0, c10)
@@ -1314,17 +1297,17 @@ def _matmul_tn_row4[
 
     comptime if N_s < 0 or (N_s % SIMD_2W) >= SIMD_W:
         while j < n_vec_end:
-            var c0 = SIMD[DType.float32, SIMD_W](0.0)
-            var c1 = SIMD[DType.float32, SIMD_W](0.0)
-            var c2 = SIMD[DType.float32, SIMD_W](0.0)
-            var c3 = SIMD[DType.float32, SIMD_W](0.0)
+            var c0 = SIMD[.float32, SIMD_W](0.0)
+            var c1 = SIMD[.float32, SIMD_W](0.0)
+            var c2 = SIMD[.float32, SIMD_W](0.0)
+            var c3 = SIMD[.float32, SIMD_W](0.0)
             for k in range(K):
                 var bv = bp.unsafe_load[width=SIMD_W](k * N + j)
                 var av = ap.unsafe_load[width=4](k * M + i)
-                c0 = SIMD[DType.float32, SIMD_W](av[0]).fma(bv, c0)
-                c1 = SIMD[DType.float32, SIMD_W](av[1]).fma(bv, c1)
-                c2 = SIMD[DType.float32, SIMD_W](av[2]).fma(bv, c2)
-                c3 = SIMD[DType.float32, SIMD_W](av[3]).fma(bv, c3)
+                c0 = SIMD[.float32, SIMD_W](av[0]).fma(bv, c0)
+                c1 = SIMD[.float32, SIMD_W](av[1]).fma(bv, c1)
+                c2 = SIMD[.float32, SIMD_W](av[2]).fma(bv, c2)
+                c3 = SIMD[.float32, SIMD_W](av[3]).fma(bv, c3)
             _store_tn_tile_row[has_relu_mask, has_scale, SIMD_W](
                 c0p, m0p, j, c0, scale
             )
@@ -1386,12 +1369,10 @@ def _matmul_tn_row1[
     var n_vec_end = (N // SIMD_W) * SIMD_W
     var j = 0
     while j < n_vec_end:
-        var c0 = SIMD[DType.float32, SIMD_W](0.0)
+        var c0 = SIMD[.float32, SIMD_W](0.0)
         for k in range(K):
             var bv = bp.unsafe_load[width=SIMD_W](k * N + j)
-            c0 = SIMD[DType.float32, SIMD_W](ap[unsafe_offset=k * M + i]).fma(
-                bv, c0
-            )
+            c0 = SIMD[.float32, SIMD_W](ap[unsafe_offset=k * M + i]).fma(bv, c0)
         _store_tn_tile_row[has_relu_mask, has_scale, SIMD_W](
             c_row, m_row, j, c0, scale
         )
@@ -1515,14 +1496,14 @@ def _matmul_tn_impl[
 
 
 def cpu_gather_batch_cols(
-    pixels: Span[Float32, _],
-    indices: Span[Int, _],
+    pixels: ImmSpan[Float32, _],
+    indices: ImmSpan[Int, _],
     batch_start: Int,
     batch_size: Int,
     num_features: Int,
     mut out_x: CPUMatrix,
     mut out_labels: List[Int],
-    all_labels: Span[Int, _],
+    all_labels: ImmSpan[Int, _],
 ):
     """Gathers a mini-batch of samples into column-major sample layout (features, batch_size).
     """
@@ -1557,7 +1538,7 @@ def cpu_gather_batch_cols(
             var s3 = idx_ptr[unsafe_offset=batch_start + b0 + 3] * num_features
             for f in range(num_features):
                 var dst = x_ptr.unsafe_offset(f * batch_size + b0)
-                var v = SIMD[DType.float32, 4](
+                var v = SIMD[.float32, 4](
                     src_ptr[unsafe_offset=s0 + f],
                     src_ptr[unsafe_offset=s1 + f],
                     src_ptr[unsafe_offset=s2 + f],
@@ -1575,13 +1556,13 @@ def cpu_gather_batch_cols(
             var s7 = idx_ptr[unsafe_offset=batch_start + b0 + 7] * num_features
             for f in range(num_features):
                 var dst = x_ptr.unsafe_offset(f * batch_size + b0)
-                var v0 = SIMD[DType.float32, 4](
+                var v0 = SIMD[.float32, 4](
                     src_ptr[unsafe_offset=s0 + f],
                     src_ptr[unsafe_offset=s1 + f],
                     src_ptr[unsafe_offset=s2 + f],
                     src_ptr[unsafe_offset=s3 + f],
                 )
-                var v1 = SIMD[DType.float32, 4](
+                var v1 = SIMD[.float32, 4](
                     src_ptr[unsafe_offset=s4 + f],
                     src_ptr[unsafe_offset=s5 + f],
                     src_ptr[unsafe_offset=s6 + f],
@@ -1603,7 +1584,7 @@ def cpu_gather_batch_cols(
 
 
 def cpu_gather_eval_cols(
-    pixels: Span[Float32, _],
+    pixels: ImmSpan[Float32, _],
     start_idx: Int,
     num_samples: Int,
     num_features: Int,
@@ -1635,14 +1616,14 @@ def cpu_gather_eval_cols(
 
 
 def cpu_gather_batch_rows(
-    pixels: Span[Float32, _],
-    indices: Span[Int, _],
+    pixels: ImmSpan[Float32, _],
+    indices: ImmSpan[Int, _],
     batch_start: Int,
     batch_size: Int,
     num_features: Int,
     mut out_x: CPUMatrix,
     mut out_labels: List[Int],
-    all_labels: Span[Int, _],
+    all_labels: ImmSpan[Int, _],
 ):
     """Gathers a mini-batch of samples into row-major sample layout (batch_size, features).
     """
@@ -1722,12 +1703,12 @@ def cpu_matmul_nn_static[
     c: StaticMatrixView[mut=True, M, N, _],
 ):
     """Compile-time specialized C = A @ B."""
-    _matmul_nn_impl[M, N, K, EPILOGUE_NONE](a.ptr, b.ptr, c.ptr, a.ptr, M, N, K)
+    _matmul_nn_impl[M, N, K, .none](a.ptr, b.ptr, c.ptr, a.ptr, M, N, K)
 
 
 @inline(.always)
 def cpu_matmul_nn_static[
-    M: Int, N: Int, K: Int, epilogue: Int = EPILOGUE_NONE
+    M: Int, N: Int, K: Int, epilogue: Epilogue = .none
 ](
     a: StaticMatrixView[M, K, _],
     b: StaticMatrixView[K, N, _],
@@ -1748,9 +1729,7 @@ def cpu_matmul_nn_bias_row_static[
     bias: StaticMatrixView[N, 1, _],
 ):
     """Compile-time specialized C = A @ B + row_bias."""
-    _matmul_nn_impl[M, N, K, EPILOGUE_BIAS_ROW](
-        a.ptr, b.ptr, c.ptr, bias.ptr, M, N, K
-    )
+    _matmul_nn_impl[M, N, K, .bias_row](a.ptr, b.ptr, c.ptr, bias.ptr, M, N, K)
 
 
 @inline(.always)
@@ -1763,7 +1742,7 @@ def cpu_matmul_nn_bias_row_relu_static[
     bias: StaticMatrixView[N, 1, _],
 ):
     """Compile-time specialized C = ReLU(A @ B + row_bias)."""
-    _matmul_nn_impl[M, N, K, EPILOGUE_BIAS_ROW_RELU](
+    _matmul_nn_impl[M, N, K, .bias_row_relu](
         a.ptr, b.ptr, c.ptr, bias.ptr, M, N, K
     )
 
@@ -1778,7 +1757,7 @@ def cpu_matmul_nn_relu_mask_static[
     c: StaticMatrixView[mut=True, M, N, _],
 ):
     """Compile-time specialized C = (A @ B) * (mask_act > 0)."""
-    _matmul_nn_impl[M, N, K, EPILOGUE_RELU_MASK](
+    _matmul_nn_impl[M, N, K, .relu_mask](
         a.ptr, b.ptr, c.ptr, mask_act.ptr, M, N, K
     )
 
@@ -1839,7 +1818,7 @@ def cpu_matmul_nt_bias_row_static[
     bias: StaticMatrixView[N, 1, _],
 ):
     """Compile-time specialized C = A @ B.T + row_bias."""
-    _matmul_nt_impl[M, N, K, False, EPILOGUE_BIAS_ROW](
+    _matmul_nt_impl[M, N, K, False, .bias_row](
         a.ptr, b.ptr, c.ptr, bias.ptr, M, N, K, 1.0
     )
 
@@ -1920,7 +1899,7 @@ def _add_bias_and_relu_impl(
         def _op[w: Int](c: Int) {imm z_row, imm a_row, imm bv}:
             var zv = z_row.unsafe_load[width=w](c) + bv
             z_row.unsafe_store[width=w](c, zv)
-            a_row.unsafe_store[width=w](c, max(zv, SIMD[DType.float32, w](0.0)))
+            a_row.unsafe_store[width=w](c, max(zv, SIMD[.float32, w](0.0)))
 
         vectorize[SIMD_W](cols, _op)
 
@@ -2008,7 +1987,7 @@ def _softmax_forward_simd_cols[
         for r in range(1, rows):
             col_max = max(col_max, zp.unsafe_load[width=SIMD_W](r * cols + c))
 
-        var sum_exp = SIMD[DType.float32, SIMD_W](0.0)
+        var sum_exp = SIMD[.float32, SIMD_W](0.0)
         for r in range(rows):
             var e_val = exp(
                 zp.unsafe_load[width=SIMD_W](r * cols + c) - col_max
@@ -2016,7 +1995,7 @@ def _softmax_forward_simd_cols[
             ap.unsafe_store[width=SIMD_W](r * cols + c, e_val)
             sum_exp += e_val
 
-        var inv_sum = SIMD[DType.float32, SIMD_W](1.0) / sum_exp
+        var inv_sum = SIMD[.float32, SIMD_W](1.0) / sum_exp
         for r in range(rows):
             var ev = ap.unsafe_load[width=SIMD_W](r * cols + c)
             ap.unsafe_store[width=SIMD_W](r * cols + c, ev * inv_sum)
@@ -2072,7 +2051,7 @@ def cpu_softmax_forward(z: CPUMatrix, mut a: CPUMatrix) raises:
 
 
 def cpu_softmax_ce_grad(
-    a2: CPUMatrix, labels: Span[Int, _], mut dz2: CPUMatrix
+    a2: CPUMatrix, labels: ImmSpan[Int, _], mut dz2: CPUMatrix
 ) raises -> Float32:
     """Computes dZ2 = A2 - one_hot(labels) and returns mean cross-entropy loss.
     """
@@ -2130,7 +2109,7 @@ def cpu_softmax_ce_grad_and_metrics[
     rows: Int, cols: Int
 ](
     z2: StaticMatrixView[rows, cols, _],
-    labels: Span[Int, _],
+    labels: ImmSpan[Int, _],
     dz2: StaticMatrixView[mut=True, rows, cols, _],
 ) -> Tuple[Float32, Int]:
     """Fuses softmax, cross-entropy loss, gradient dZ2, and correct count in registers.
@@ -2150,8 +2129,8 @@ def cpu_softmax_ce_grad_and_metrics[
         comptime for r in range(1, rows):
             col_max = max(col_max, zp.unsafe_load[width=SIMD_W](r * cols + c))
 
-        var exps = Array[SIMD[DType.float32, SIMD_W], rows](uninitialized=True)
-        var sum_exp = SIMD[DType.float32, SIMD_W](0.0)
+        var exps = Array[SIMD[.float32, SIMD_W], rows](uninitialized=True)
+        var sum_exp = SIMD[.float32, SIMD_W](0.0)
         comptime for r in range(rows):
             var e_val = exp(
                 zp.unsafe_load[width=SIMD_W](r * cols + c) - col_max
@@ -2159,8 +2138,8 @@ def cpu_softmax_ce_grad_and_metrics[
             exps[r] = e_val
             sum_exp += e_val
 
-        var inv_sum = SIMD[DType.float32, SIMD_W](1.0) / sum_exp
-        var probs = Array[SIMD[DType.float32, SIMD_W], rows](uninitialized=True)
+        var inv_sum = SIMD[.float32, SIMD_W](1.0) / sum_exp
+        var probs = Array[SIMD[.float32, SIMD_W], rows](uninitialized=True)
         comptime for r in range(rows):
             var p = exps[r] * inv_sum
             probs[r] = p
@@ -2223,7 +2202,7 @@ def cpu_softmax_ce_grad_metrics_rows[
     batch_size: Int, num_classes: Int
 ](
     z2: StaticMatrixView[batch_size, num_classes, _],
-    labels: Span[Int, _],
+    labels: ImmSpan[Int, _],
     dz2: StaticMatrixView[mut=True, batch_size, num_classes, _],
     db2: StaticMatrixView[mut=True, num_classes, 1, _],
 ) -> Tuple[Float32, Int]:
@@ -2284,10 +2263,8 @@ def _relu_backward_mask_impl(
     def _mask[w: Int](i: Int) {imm zp, imm dp}:
         var zv = zp.unsafe_load[width=w](i)
         var dv = dp.unsafe_load[width=w](i)
-        var mask = zv.gt(SIMD[DType.float32, w](0.0))
-        dp.unsafe_store[width=w](
-            i, mask.select(dv, SIMD[DType.float32, w](0.0))
-        )
+        var mask = zv.gt(SIMD[.float32, w](0.0))
+        dp.unsafe_store[width=w](i, mask.select(dv, SIMD[.float32, w](0.0)))
 
     vectorize[SIMD_W](n, _mask)
 
@@ -2335,7 +2312,7 @@ def _sum_axis1_scaled_impl(
     @inline(.always)
     def row_worker(r: Int) {imm mp, imm op, imm cols, imm scale}:
         var row_ptr = mp.unsafe_offset(r * cols)
-        var vec_acc = SIMD[DType.float32, SIMD_W](0.0)
+        var vec_acc = SIMD[.float32, SIMD_W](0.0)
         var c = 0
         var c_vec_end = (cols // SIMD_W) * SIMD_W
         while c < c_vec_end:
@@ -2394,10 +2371,10 @@ def cpu_sum_axis0_scaled_static[
 
     comptime if SIMD_W <= 4:
         while c < c_vec4_end:
-            var acc0 = SIMD[DType.float32, SIMD_W](0.0)
-            var acc1 = SIMD[DType.float32, SIMD_W](0.0)
-            var acc2 = SIMD[DType.float32, SIMD_W](0.0)
-            var acc3 = SIMD[DType.float32, SIMD_W](0.0)
+            var acc0 = SIMD[.float32, SIMD_W](0.0)
+            var acc1 = SIMD[.float32, SIMD_W](0.0)
+            var acc2 = SIMD[.float32, SIMD_W](0.0)
+            var acc3 = SIMD[.float32, SIMD_W](0.0)
             for r in range(rows):
                 var rp = mp.unsafe_offset(r * cols + c)
                 acc0 += rp.unsafe_load[width=SIMD_W](0)
@@ -2411,7 +2388,7 @@ def cpu_sum_axis0_scaled_static[
             c += SIMD_4W
 
     while c < c_vec_end:
-        var acc = SIMD[DType.float32, SIMD_W](0.0)
+        var acc = SIMD[.float32, SIMD_W](0.0)
         for r in range(rows):
             acc += mp.unsafe_load[width=SIMD_W](r * cols + c)
         op.unsafe_store[width=SIMD_W](c, acc * scale)
@@ -2452,8 +2429,8 @@ def _sgd_momentum_update_impl[
         def _update[
             w: Int
         ](i: Int) {imm p_off, imm g_off, imm v_off, imm neg_lr, imm momentum}:
-            var mom_v = SIMD[DType.float32, w](momentum)
-            var nlr_v = SIMD[DType.float32, w](neg_lr)
+            var mom_v = SIMD[.float32, w](momentum)
+            var nlr_v = SIMD[.float32, w](neg_lr)
             var v = mom_v.fma(
                 v_off.unsafe_load[width=w](i), g_off.unsafe_load[width=w](i)
             )
@@ -2579,7 +2556,7 @@ def cpu_argmax_axis0(probs: CPUMatrix, mut preds: List[Int]) raises:
 
 @inline(.always)
 def cpu_count_correct(
-    preds: Span[Int, _], labels: Span[Int, _], count: Int
+    preds: ImmSpan[Int, _], labels: ImmSpan[Int, _], count: Int
 ) -> Int:
     var pp = preds.unsafe_ptr()
     var lp = labels.unsafe_ptr()
@@ -2589,7 +2566,7 @@ def cpu_count_correct(
     def _cnt[w: Int](i: Int) {mut total, imm pp, imm lp}:
         var pv = pp.unsafe_load[width=w](i)
         var lv = lp.unsafe_load[width=w](i)
-        total += Int(pv.eq(lv).cast[DType.int64]().reduce_add())
+        total += Int(pv.eq(lv).cast[.int64]().reduce_add())
 
     vectorize[SIMD_W](count, _cnt)
     return total
@@ -2602,7 +2579,7 @@ def cpu_eval_batch_logits_and_metrics[
     z2: StaticMatrixView[rows, cols, _],
     mut out_preds: List[Int],
     offset: Int,
-    labels: Span[Int, _],
+    labels: ImmSpan[Int, _],
     has_labels: Bool,
 ) -> Int:
     """Argmax directly on logits z2 (monotonic with softmax) without computing exp.
@@ -2631,7 +2608,7 @@ def cpu_eval_batch_logits_rows[
     z2: StaticMatrixView[batch_size, num_classes, _],
     mut out_preds: List[Int],
     offset: Int,
-    labels: Span[Int, _],
+    labels: ImmSpan[Int, _],
 ) -> Int:
     """Row-major argmax directly on contiguous logits z2(batch_size, num_classes).
     """
@@ -2655,7 +2632,7 @@ def cpu_eval_batch_logits_rows[
 
 
 def cpu_predict_mlp_single(
-    pixels: Span[Float32, _],
+    pixels: ImmSpan[Float32, _],
     w1: CPUMatrix,
     b1: CPUMatrix,
     w2: CPUMatrix,
@@ -2675,7 +2652,7 @@ def cpu_predict_mlp_single(
     var out_dim = w2.rows
 
     var a1 = List[Float32](length=hidden, fill=Float32(0.0))
-    _matmul_nn_matvec[EPILOGUE_BIAS_RELU](
+    _matmul_nn_matvec[.bias_relu](
         w1.data.unsafe_ptr(),
         pixels.unsafe_ptr(),
         a1.unsafe_ptr(),
@@ -2685,7 +2662,7 @@ def cpu_predict_mlp_single(
     )
 
     var probs = List[Float32](length=out_dim, fill=Float32(0.0))
-    _matmul_nn_matvec[EPILOGUE_BIAS](
+    _matmul_nn_matvec[.bias](
         w2.data.unsafe_ptr(),
         a1.unsafe_ptr(),
         probs.unsafe_ptr(),
@@ -2720,13 +2697,13 @@ def cpu_predict_mlp_single(
 
 
 def cpu_gather_batch_rows_shifted(
-    pixels: Span[Float32, _],
-    indices: Span[Int, _],
+    pixels: ImmSpan[Float32, _],
+    indices: ImmSpan[Int, _],
     batch_start: Int,
     batch_size: Int,
     mut out_x: CPUMatrix,
     mut out_labels: List[Int],
-    all_labels: Span[Int, _],
+    all_labels: ImmSpan[Int, _],
     mut rng_state: UInt32,
 ):
     """Gathers shuffled 28x28 rows with random +/-1 pixel x/y shifts."""
@@ -2844,7 +2821,7 @@ def cpu_apply_relu_mask_scale_static[
             var m = m_sub.unsafe_load[width=w](i)
             var v = d_sub.unsafe_load[width=w](i) * scale
             d_sub.unsafe_store[width=w](
-                i, m.gt(0.0).select(v, SIMD[DType.float32, w](0.0))
+                i, m.gt(0.0).select(v, SIMD[.float32, w](0.0))
             )
 
         vectorize[SIMD_W](count, _vec)
@@ -2868,7 +2845,7 @@ def cpu_softmax_ce_grad_metrics_smooth_rows[
     batch_size: Int, num_classes: Int
 ](
     z2: StaticMatrixView[batch_size, num_classes, _],
-    labels: Span[Int, _],
+    labels: ImmSpan[Int, _],
     dz2: StaticMatrixView[mut=True, batch_size, num_classes, _],
     db2: StaticMatrixView[mut=True, num_classes, 1, _],
     smoothing: Float32,
@@ -3012,7 +2989,7 @@ def cpu_adamw_update_static[
 
 
 def cpu_predict_mlp3_single(
-    pixels: Span[Float32, _],
+    pixels: ImmSpan[Float32, _],
     w1: CPUMatrix,
     b1: CPUMatrix,
     w2: CPUMatrix,
@@ -3030,7 +3007,7 @@ def cpu_predict_mlp3_single(
         raise Error("cpu_predict_mlp3_single: shape mismatch")
 
     var a1 = List[Float32](length=h1, fill=Float32(0.0))
-    _matmul_nn_impl[epilogue=EPILOGUE_BIAS_ROW_RELU](
+    _matmul_nn_impl[epilogue=.bias_row_relu](
         pixels.unsafe_ptr(),
         w1.data.unsafe_ptr(),
         a1.unsafe_ptr(),
@@ -3041,7 +3018,7 @@ def cpu_predict_mlp3_single(
     )
 
     var a2 = List[Float32](length=h2, fill=Float32(0.0))
-    _matmul_nn_impl[epilogue=EPILOGUE_BIAS_ROW_RELU](
+    _matmul_nn_impl[epilogue=.bias_row_relu](
         a1.unsafe_ptr(),
         w2.data.unsafe_ptr(),
         a2.unsafe_ptr(),
@@ -3052,7 +3029,7 @@ def cpu_predict_mlp3_single(
     )
 
     var probs = List[Float32](length=out_dim, fill=Float32(0.0))
-    _matmul_nn_matvec[EPILOGUE_BIAS](
+    _matmul_nn_matvec[.bias](
         w3.data.unsafe_ptr(),
         a2.unsafe_ptr(),
         probs.unsafe_ptr(),

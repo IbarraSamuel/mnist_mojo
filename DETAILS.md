@@ -335,7 +335,7 @@ With **epilogue fusion** (`_store_nn_tile_row`), while the accumulated dot-produ
 In GPU programming, work is organized into a 3-level hierarchy:
 
 1. **Grid**: All threads launched by one kernel call, split into **blocks** (`grid_dim`).
-2. **Threadblock**: A group of threads (e.g. `16 x 16 = 256` threads via `block_dim`) that run on the same compute core and can share ultra-fast on-chip **Shared Memory** (`.SHARED`) and synchronize with `barrier()`.
+2. **Threadblock**: A group of threads (e.g. `16 x 16 = 256` threads via `block_dim`) that run on the same compute core and can share ultra-fast on-chip **Shared Memory** (`.shared`) and synchronize with `barrier()`.
 3. **Warp / SIMD-group**: A hardware lockstep group of threads inside a block (`WARP_SIZE` threads, e.g. 32 or 64) that execute the same instruction together and can exchange register values directly using warp primitives like `warp.sum()`.
 
 ### 7.2 The GPU Memory Hierarchy
@@ -343,7 +343,7 @@ In GPU programming, work is organized into a 3-level hierarchy:
 | Memory Tier | Scope | Speed | Size | How We Use It |
 | :--- | :--- | :--- | :--- | :--- |
 | **Registers** | Private per thread | Fastest (~1 cycle) | Tiny | Loop accumulators (`acc00, acc01, acc10, acc11`) |
-| **Shared Memory (`.SHARED`)** | Shared within 1 block | Very fast (~few cycles) | ~32 KB / block | Matrix tiles `sa`, `sb` and warp reduction scratchpads |
+| **Shared Memory (`.shared`)** | Shared within 1 block | Very fast (~few cycles) | ~32 KB / block | Matrix tiles `sa`, `sb` and warp reduction scratchpads |
 | **Global Memory (`DeviceBuffer`)** | Visible to all blocks & host | Slowest (hundreds of cycles) | Gigabytes | `w1, w2, x_train_dev, x_b, a1, z2, ...` |
 
 ### 7.3 Coalesced Memory Access
@@ -360,7 +360,7 @@ If every thread in a naive GPU matmul read its entire row of `A` and column of `
 
 Instead, `matmul_nn_kernel` and `matmul_tn_kernel` use **Shared-Memory Tiling**:
 1. Divide `K` into chunks of `TILE_SIZE = 16`.
-2. All 256 threads in the `16x16` block cooperate to load one `16x16` tile of `A` (`sa`) and one `16x16` tile of `B` (`sb`) from global memory into `.SHARED` memory (coalesced!).
+2. All 256 threads in the `16x16` block cooperate to load one `16x16` tile of `A` (`sa`) and one `16x16` tile of `B` (`sb`) from global memory into `.shared` memory (coalesced!).
 3. Call `barrier()` so every thread knows the tile is ready.
 4. Every thread multiplies its row of `sa` by its column of `sb` for `k = 0..15`, accumulating in a fast **register**.
 5. Call `barrier()`, then move to the next `k_base` tile.
@@ -372,7 +372,7 @@ For larger matrices (`M >= 64 and N >= 64`, such as `Fwd1`, `Eval`, and `Bwd dW1
 
 ### 7.5 Shared-Memory Bank Conflict Padding (`+ 1`)
 
-On-chip `.SHARED` memory is divided into parallel SRAM **banks** (typically 32 banks, 4 bytes wide). If multiple threads in a warp read the **same column** `sa[0..15, k]` and the row width is `16` or `32`, multiple rows map to the *exact same memory bank*, forcing the hardware to serialize those reads one after another (**bank conflict**).
+On-chip `.shared` memory is divided into parallel SRAM **banks** (typically 32 banks, 4 bytes wide). If multiple threads in a warp read the **same column** `sa[0..15, k]` and the row width is `16` or `32`, multiple rows map to the *exact same memory bank*, forcing the hardware to serialize those reads one after another (**bank conflict**).
 
 By declaring shared tiles with **`+ 1` extra padding column**:
 

@@ -1,4 +1,3 @@
-from std.math import abs
 from std.os import remove
 from std.testing import assert_equal, assert_true, TestSuite
 
@@ -6,6 +5,7 @@ from cpu_ops import (
     CPUMatrix,
     cpu_add_bias_and_relu,
     cpu_argmax_axis0,
+    cpu_count_correct,
     cpu_matmul_nn,
     cpu_matmul_nt,
     cpu_matmul_tn,
@@ -14,6 +14,7 @@ from cpu_ops import (
     cpu_softmax_forward,
     cpu_sum_axis1_scaled,
 )
+from image import TrainData
 from load_file import _find_line_bounds, _parse_mnist_row
 from image_io import load_pgm_grayscale, preprocess_for_mnist
 from predict import predict_single
@@ -233,6 +234,29 @@ def test_pgm_preprocess_and_predict() raises:
     var pred, probs = predict_single(Span(normed), w1, b1, w2, b2)
     assert_equal(pred, 2)
     assert_true(probs[2] > Float32(0.9))
+
+
+def test_matrix_view_store_and_imm_span() raises:
+    var m = CPUMatrix(2, 2)
+    var mv = m.mut_view()
+    mv.store(0, 1, Float32(3.5))
+    mv.store(1, 0, Float32(-2.0))
+    assert_close(m.view().load(0, 1), 3.5)
+    assert_close(m.view().load(1, 0), -2.0)
+
+    var labels: List[Int] = [0, 1, 2, 3]
+    assert_equal(cpu_count_correct(Span(labels), Span(labels), 4), 4)
+
+
+def test_train_data_sized() raises:
+    var row = String("5,0,128,255,64")
+    var td = TrainData[2, 2, .uint8](row, 0, row.byte_length())
+    assert_equal(len(td), 4)
+    assert_equal(td.get_label(), 5)
+    assert_equal(td[0], 0)
+    assert_equal(td[1], 128)
+    assert_equal(td[2], 255)
+    assert_equal(td[3], 64)
 
 
 def main() raises:

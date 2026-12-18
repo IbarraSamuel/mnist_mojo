@@ -28,7 +28,7 @@ struct DeviceMatrix[dtype: DType, rows: Int, cols: Int](Movable):
         with self.buffer.map_to_host() as host:
             randn(host.as_span(), mean=0.0, standard_deviation=std_dev)
 
-    def copy_from_host(mut self, span: Span[Scalar[Self.dtype], _]) raises:
+    def copy_from_host(mut self, span: ImmSpan[Scalar[Self.dtype], _]) raises:
         """Copies `span` into the device buffer via host mapping."""
         if len(span) < Self.num_elements:
             raise Error("DeviceMatrix.copy_from_host: source span too small")

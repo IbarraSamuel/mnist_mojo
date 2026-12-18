@@ -1,4 +1,4 @@
-from std.math import floor, max, min, round
+from std.math import floor, round
 from std.os import Process, remove
 from std.pathlib import Path
 from std.sys import CompilationTarget
@@ -24,12 +24,12 @@ struct GrayImage(Movable):
 
 
 @inline(.always)
-def _u16_le(bytes: Span[Byte, _], off: Int) -> Int:
+def _u16_le(bytes: ImmSpan[Byte, _], off: Int) -> Int:
     return Int(bytes[off]) | (Int(bytes[off + 1]) << 8)
 
 
 @inline(.always)
-def _i32_le(bytes: Span[Byte, _], off: Int) -> Int:
+def _i32_le(bytes: ImmSpan[Byte, _], off: Int) -> Int:
     var u = (
         UInt32(bytes[off])
         | (UInt32(bytes[off + 1]) << 8)
@@ -82,21 +82,22 @@ def load_bmp_grayscale(path: String) raises -> GrayImage:
         for x in range(width):
             var p_off = row_off + x * bytes_per_pixel
             var gray: Float32
-            if bpp == 8:
-                gray = Float32(bytes[p_off]) * INV_255
-            elif bpp == 24:
-                var b = Float32(bytes[p_off]) * INV_255
-                var g = Float32(bytes[p_off + 1]) * INV_255
-                var r = Float32(bytes[p_off + 2]) * INV_255
-                gray = LUMA_R * r + LUMA_G * g + LUMA_B * b
-            else:
-                var b = Float32(bytes[p_off]) * INV_255
-                var g = Float32(bytes[p_off + 1]) * INV_255
-                var r = Float32(bytes[p_off + 2]) * INV_255
-                var a = Float32(bytes[p_off + 3]) * INV_255
-                var lum = LUMA_R * r + LUMA_G * g + LUMA_B * b
-                # Composite transparent pixels against a white background
-                gray = lum * a + (1.0 - a)
+            match bpp:
+                case 8:
+                    gray = Float32(bytes[p_off]) * INV_255
+                case 24:
+                    var b = Float32(bytes[p_off]) * INV_255
+                    var g = Float32(bytes[p_off + 1]) * INV_255
+                    var r = Float32(bytes[p_off + 2]) * INV_255
+                    gray = LUMA_R * r + LUMA_G * g + LUMA_B * b
+                case _:
+                    var b = Float32(bytes[p_off]) * INV_255
+                    var g = Float32(bytes[p_off + 1]) * INV_255
+                    var r = Float32(bytes[p_off + 2]) * INV_255
+                    var a = Float32(bytes[p_off + 3]) * INV_255
+                    var lum = LUMA_R * r + LUMA_G * g + LUMA_B * b
+                    # Composite transparent pixels against a white background
+                    gray = lum * a + (1.0 - a)
             pixels[y * width + x] = gray
 
     return GrayImage(width, height, pixels^)
@@ -112,7 +113,7 @@ def _is_ws(b: Byte) -> Bool:
     )
 
 
-def _next_pgm_token(bytes: Span[Byte, _], mut pos: Int) raises -> String:
+def _next_pgm_token(bytes: ImmSpan[Byte, _], mut pos: Int) raises -> String:
     var n = len(bytes)
     while pos < n:
         if _is_ws(bytes[pos]):
@@ -127,7 +128,7 @@ def _next_pgm_token(bytes: Span[Byte, _], mut pos: Int) raises -> String:
     var start = pos
     while pos < n and not _is_ws(bytes[pos]) and bytes[pos] != Byte(ord("#")):
         pos += 1
-    return String(unsafe_from_utf8=bytes[start:pos])
+    return String(from_utf8=bytes[start:pos])
 
 
 def load_pgm_grayscale(path: String) raises -> GrayImage:
@@ -202,7 +203,7 @@ def load_image_grayscale(path: String) raises -> GrayImage:
 
 
 def _resize_bilinear(
-    src: Span[Float32, _],
+    src: ImmSpan[Float32, _],
     src_w: Int,
     src_h: Int,
     dst_w: Int,

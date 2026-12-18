@@ -58,7 +58,7 @@ def _find_line_bounds(
     var cap = capacity_hint if capacity_hint > 0 else 64
     var starts = List[Int](capacity=cap)
     var ends = List[Int](capacity=cap)
-    var nl_vec = SIMD[DType.uint8, U8_SIMD_W](NL_BYTE)
+    var nl_vec = SIMD[.uint8, U8_SIMD_W](NL_BYTE)
 
     var i = 0
     while i < n:
@@ -83,7 +83,7 @@ def _find_line_bounds(
 def _parse_mnist_row[
     has_label: Bool
 ](
-    bytes: Span[UInt8, _],
+    bytes: ImmSpan[UInt8, _],
     start: Int,
     end: Int,
     num_features: Int,
@@ -139,12 +139,8 @@ def load_mnist_csv[
 ) raises -> MNISTDataset:
     """Loads an MNIST CSV file (train.csv or test.csv) in parallel."""
     var text = Path(path).read_text()
-    var first_nl: Int
-    match text.find("\n"):
-        case .Some(idx):
-            first_nl = idx
-        case .None:
-            raise Error(t"CSV file {path} has no header newline")
+    guard case .some(first_nl) = text.find("\n") else:
+        raise Error(t"CSV file {path} has no header newline")
 
     var body = text[byte = first_nl + 1 :]
     var starts, ends = _find_line_bounds(
@@ -213,12 +209,8 @@ def read_image_file[
     """Loads labeled MNIST rows into a List[TrainData] in parallel."""
     comptime TD = TrainData[rows, cols, dtype]
     var text_data = Path(path).read_text()
-    var first_nl: Int
-    match text_data.find("\n"):
-        case .Some(idx):
-            first_nl = idx
-        case .None:
-            raise Error(t"CSV file {path} has no header newline")
+    guard case .some(first_nl) = text_data.find("\n") else:
+        raise Error(t"CSV file {path} has no header newline")
 
     var body = text_data[byte = first_nl + 1 :]
     var starts, ends = _find_line_bounds(body)

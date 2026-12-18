@@ -14,7 +14,7 @@ comptime DEFAULT_WEIGHTS_PATH = "mnist_weights.bin"
 
 
 def predict_single(
-    pixels_28x28: Span[Float32, _],
+    pixels_28x28: ImmSpan[Float32, _],
     w1: CPUMatrix,
     b1: CPUMatrix,
     w2: CPUMatrix,

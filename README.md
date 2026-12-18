@@ -6,9 +6,9 @@ A complete handwritten-digit recognition pipeline written in pure Mojo and MAXâ€
 
 ## How This Project Was Created
 
-This repository began as an early Mojo experiment comparing a pure-Mojo MNIST implementation against Python/NumPy (`notes.md`, `LayoutTensor` prototypes, and kernel experiments). As Mojo and MAX evolved, those early prototypes were refactored and completed into an end-to-end training and inference project targeting current Mojo + MAX (`1.x` nightly via Pixi):
+This repository began as an early Mojo experiment comparing a pure-Mojo MNIST implementation against Python/NumPy (`notes.md`, `LayoutTensor` prototypes, and kernel experiments). As Mojo and MAX evolved, those early prototypes were refactored and completed into an end-to-end training and inference project targeting Mojo 1.3 + MAX 26.8 (stable via Pixi):
 
-1. **Syntax & Stdlib Modernization**: Migrated legacy traits (`comptime`, `def`), `std.*` modules, `max.algorithm.parallelize`, `max.gpu`, and `layout.TileTensor` (with `UntrackedOrigin` inside device lambdas).
+1. **Syntax & Stdlib Modernization**: Migrated legacy traits (`comptime`, `def`), `std.*` modules, `max.algorithm.parallelize`, `max.gpu`, and `layout.TileTensor` (with `UnsafeUntrackedOrigin` inside GPU kernels).
 2. **Parallel Data Pipeline**: Replaced broken row-parsing logic with a CRLF-safe, zero-allocation byte scanner (`src/load_file.mojo`) that parses 42,000 training rows and 28,000 test rows in ~0.3s.
 3. **Dual Compute Backends (CPU & GPU)**:
    - Built a multi-threaded SIMD CPU backend (`src/cpu_ops.mojo`) using `CPUMatrix`.
@@ -36,7 +36,7 @@ Defined in [`src/train.mojo`](src/train.mojo):
 
 | Path | Purpose |
 | :--- | :--- |
-| [`pixi.toml`](pixi.toml) | Pixi workspace (`mojo = "*"`, `max = "*"` from `max-nightly`) and tasks (`train`, `train-gpu`, `predict`, `test`) |
+| [`pixi.toml`](pixi.toml) | Pixi workspace (`mojo = "*"`, `max = "*"` from `max`) and tasks (`train`, `train-gpu`, `predict`, `test`) |
 | [`src/train.mojo`](src/train.mojo) | End-to-end CPU/GPU training, validation, Kaggle test prediction CSV export, and weight saving |
 | [`src/load_file.mojo`](src/load_file.mojo) | Parallel CRLF-safe CSV loader (`load_mnist_csv`) normalizing uint8 pixels to `[0.0, 1.0]` `Float32` |
 | [`src/cpu_ops.mojo`](src/cpu_ops.mojo) | `CPUMatrix` and parallel/SIMD forward, backward, softmax CE, reduction, and SGD momentum ops |

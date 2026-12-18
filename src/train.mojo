@@ -2,8 +2,7 @@ from std.math import cos, pi
 from std.memory import unsafe_memcpy
 from std.pathlib import Path
 from std.random import seed, shuffle
-from std.sys import get_defined_bool, has_accelerator
-from std.sys.info import CompilationTarget
+from std.sys import CompilationTarget, get_defined_bool, has_accelerator
 from std.time import perf_counter
 from max.gpu.host import DeviceContext
 
@@ -93,7 +92,7 @@ def cosine_lr(step_num: Int) -> Float32:
     )
 
 
-def write_submission_csv(path: String, preds: Span[Int, _]) raises:
+def write_submission_csv(path: String, preds: ImmSpan[Int, _]) raises:
     """Writes Kaggle Digit Recognizer submission CSV: ImageId,Label."""
     var out = String("ImageId,Label\n")
     for i in range(len(preds)):
@@ -103,7 +102,7 @@ def write_submission_csv(path: String, preds: Span[Int, _]) raises:
 
 def print_sample_predictions(
     dataset: MNISTDataset,
-    preds: Span[Int, _],
+    preds: ImmSpan[Int, _],
     start_idx: Int,
     count: Int,
     title: String,
@@ -537,19 +536,19 @@ def evaluate_gpu[
     num_samples: Int, has_labels: Bool
 ](
     ctx: DeviceContext,
-    x_all: DeviceMatrix[DType.float32, num_samples, IMG_PIXELS],
-    y_all: DeviceMatrix[DType.int32, num_samples, 1],
-    w1: DeviceMatrix[DType.float32, IMG_PIXELS, HIDDEN1],
-    b1: DeviceMatrix[DType.float32, HIDDEN1, 1],
-    w2: DeviceMatrix[DType.float32, HIDDEN1, HIDDEN2],
-    b2: DeviceMatrix[DType.float32, HIDDEN2, 1],
-    w3: DeviceMatrix[DType.float32, NUM_CLASSES, HIDDEN2],
-    b3: DeviceMatrix[DType.float32, NUM_CLASSES, 1],
-    mut a1_eval: DeviceMatrix[DType.float32, GPU_EVAL_BATCH, HIDDEN1],
-    mut a2_eval: DeviceMatrix[DType.float32, GPU_EVAL_BATCH, HIDDEN2],
-    mut z3_eval: DeviceMatrix[DType.float32, GPU_EVAL_BATCH, NUM_CLASSES],
-    mut out_preds: DeviceMatrix[DType.int32, num_samples, 1],
-    mut total_correct_dev: DeviceMatrix[DType.int32, 1, 1],
+    x_all: DeviceMatrix[.float32, num_samples, IMG_PIXELS],
+    y_all: DeviceMatrix[.int32, num_samples, 1],
+    w1: DeviceMatrix[.float32, IMG_PIXELS, HIDDEN1],
+    b1: DeviceMatrix[.float32, HIDDEN1, 1],
+    w2: DeviceMatrix[.float32, HIDDEN1, HIDDEN2],
+    b2: DeviceMatrix[.float32, HIDDEN2, 1],
+    w3: DeviceMatrix[.float32, NUM_CLASSES, HIDDEN2],
+    b3: DeviceMatrix[.float32, NUM_CLASSES, 1],
+    mut a1_eval: DeviceMatrix[.float32, GPU_EVAL_BATCH, HIDDEN1],
+    mut a2_eval: DeviceMatrix[.float32, GPU_EVAL_BATCH, HIDDEN2],
+    mut z3_eval: DeviceMatrix[.float32, GPU_EVAL_BATCH, NUM_CLASSES],
+    mut out_preds: DeviceMatrix[.int32, num_samples, 1],
+    mut total_correct_dev: DeviceMatrix[.int32, 1, 1],
 ) raises -> Int:
     """Zero-copy sample-major 3-layer evaluation on GPU."""
     total_correct_dev.fill(0)
@@ -561,7 +560,7 @@ def evaluate_gpu[
         gpu_matmul_nn_bias_row_relu(ctx, a1_eval, w2, b2, a2_eval)
         gpu_matmul_nt_bias_row(ctx, a2_eval, w3, b3, z3_eval)
         gpu_eval_argmax_rows_count[
-            DType.float32, GPU_EVAL_BATCH, NUM_CLASSES, num_samples, has_labels
+            .float32, GPU_EVAL_BATCH, NUM_CLASSES, num_samples, has_labels
         ](ctx, z3_eval, y_all, offset, out_preds, total_correct_dev)
 
     comptime if has_labels:
@@ -575,12 +574,12 @@ def train_and_predict_gpu(train_ds: MNISTDataset, test_ds: MNISTDataset) raises:
     var ctx = DeviceContext()
     print("Running on GPU:", ctx.device().get_name(), "api:", ctx.api())
 
-    var x_train_dev = DeviceMatrix[DType.float32, TRAIN_SPLIT, IMG_PIXELS](ctx)
-    var y_train_dev = DeviceMatrix[DType.int32, TRAIN_SPLIT, 1](ctx)
-    var x_val_dev = DeviceMatrix[DType.float32, VAL_SPLIT, IMG_PIXELS](ctx)
-    var y_val_dev = DeviceMatrix[DType.int32, VAL_SPLIT, 1](ctx)
-    var x_test_dev = DeviceMatrix[DType.float32, TEST_ROWS, IMG_PIXELS](ctx)
-    var y_test_dummy = DeviceMatrix[DType.int32, TEST_ROWS, 1](ctx, fill=0)
+    var x_train_dev = DeviceMatrix[.float32, TRAIN_SPLIT, IMG_PIXELS](ctx)
+    var y_train_dev = DeviceMatrix[.int32, TRAIN_SPLIT, 1](ctx)
+    var x_val_dev = DeviceMatrix[.float32, VAL_SPLIT, IMG_PIXELS](ctx)
+    var y_val_dev = DeviceMatrix[.int32, VAL_SPLIT, 1](ctx)
+    var x_test_dev = DeviceMatrix[.float32, TEST_ROWS, IMG_PIXELS](ctx)
+    var y_test_dummy = DeviceMatrix[.int32, TEST_ROWS, 1](ctx, fill=0)
 
     var train_pixels_span = Span(train_ds.pixels)[0 : TRAIN_SPLIT * IMG_PIXELS]
     var val_pixels_span = Span(train_ds.pixels)[
@@ -600,12 +599,12 @@ def train_and_predict_gpu(train_ds: MNISTDataset, test_ds: MNISTDataset) raises:
         y_val_i32.append(Int32(train_ds.labels[i]))
     y_val_dev.copy_from_host(Span(y_val_i32))
 
-    var w1 = DeviceMatrix[DType.float32, IMG_PIXELS, HIDDEN1](ctx)
-    var b1 = DeviceMatrix[DType.float32, HIDDEN1, 1](ctx, fill=0.0)
-    var w2 = DeviceMatrix[DType.float32, HIDDEN1, HIDDEN2](ctx)
-    var b2 = DeviceMatrix[DType.float32, HIDDEN2, 1](ctx, fill=0.0)
-    var w3 = DeviceMatrix[DType.float32, NUM_CLASSES, HIDDEN2](ctx)
-    var b3 = DeviceMatrix[DType.float32, NUM_CLASSES, 1](ctx, fill=0.0)
+    var w1 = DeviceMatrix[.float32, IMG_PIXELS, HIDDEN1](ctx)
+    var b1 = DeviceMatrix[.float32, HIDDEN1, 1](ctx, fill=0.0)
+    var w2 = DeviceMatrix[.float32, HIDDEN1, HIDDEN2](ctx)
+    var b2 = DeviceMatrix[.float32, HIDDEN2, 1](ctx, fill=0.0)
+    var w3 = DeviceMatrix[.float32, NUM_CLASSES, HIDDEN2](ctx)
+    var b3 = DeviceMatrix[.float32, NUM_CLASSES, 1](ctx, fill=0.0)
 
     w1.init_he(ctx, IMG_PIXELS)
     w2.init_he(ctx, HIDDEN1)
@@ -618,45 +617,45 @@ def train_and_predict_gpu(train_ds: MNISTDataset, test_ds: MNISTDataset) raises:
     var best_hw3 = CPUMatrix(NUM_CLASSES, HIDDEN2)
     var best_hb3 = CPUMatrix(NUM_CLASSES, 1)
 
-    var mw1 = DeviceMatrix[DType.float32, IMG_PIXELS, HIDDEN1](ctx, fill=0.0)
-    var vw1 = DeviceMatrix[DType.float32, IMG_PIXELS, HIDDEN1](ctx, fill=0.0)
-    var mb1 = DeviceMatrix[DType.float32, HIDDEN1, 1](ctx, fill=0.0)
-    var vb1 = DeviceMatrix[DType.float32, HIDDEN1, 1](ctx, fill=0.0)
-    var mw2 = DeviceMatrix[DType.float32, HIDDEN1, HIDDEN2](ctx, fill=0.0)
-    var vw2 = DeviceMatrix[DType.float32, HIDDEN1, HIDDEN2](ctx, fill=0.0)
-    var mb2 = DeviceMatrix[DType.float32, HIDDEN2, 1](ctx, fill=0.0)
-    var vb2 = DeviceMatrix[DType.float32, HIDDEN2, 1](ctx, fill=0.0)
-    var mw3 = DeviceMatrix[DType.float32, NUM_CLASSES, HIDDEN2](ctx, fill=0.0)
-    var vw3 = DeviceMatrix[DType.float32, NUM_CLASSES, HIDDEN2](ctx, fill=0.0)
-    var mb3 = DeviceMatrix[DType.float32, NUM_CLASSES, 1](ctx, fill=0.0)
-    var vb3 = DeviceMatrix[DType.float32, NUM_CLASSES, 1](ctx, fill=0.0)
+    var mw1 = DeviceMatrix[.float32, IMG_PIXELS, HIDDEN1](ctx, fill=0.0)
+    var vw1 = DeviceMatrix[.float32, IMG_PIXELS, HIDDEN1](ctx, fill=0.0)
+    var mb1 = DeviceMatrix[.float32, HIDDEN1, 1](ctx, fill=0.0)
+    var vb1 = DeviceMatrix[.float32, HIDDEN1, 1](ctx, fill=0.0)
+    var mw2 = DeviceMatrix[.float32, HIDDEN1, HIDDEN2](ctx, fill=0.0)
+    var vw2 = DeviceMatrix[.float32, HIDDEN1, HIDDEN2](ctx, fill=0.0)
+    var mb2 = DeviceMatrix[.float32, HIDDEN2, 1](ctx, fill=0.0)
+    var vb2 = DeviceMatrix[.float32, HIDDEN2, 1](ctx, fill=0.0)
+    var mw3 = DeviceMatrix[.float32, NUM_CLASSES, HIDDEN2](ctx, fill=0.0)
+    var vw3 = DeviceMatrix[.float32, NUM_CLASSES, HIDDEN2](ctx, fill=0.0)
+    var mb3 = DeviceMatrix[.float32, NUM_CLASSES, 1](ctx, fill=0.0)
+    var vb3 = DeviceMatrix[.float32, NUM_CLASSES, 1](ctx, fill=0.0)
 
-    var dw1 = DeviceMatrix[DType.float32, IMG_PIXELS, HIDDEN1](ctx)
-    var db1 = DeviceMatrix[DType.float32, HIDDEN1, 1](ctx)
-    var dw2 = DeviceMatrix[DType.float32, HIDDEN1, HIDDEN2](ctx)
-    var db2 = DeviceMatrix[DType.float32, HIDDEN2, 1](ctx)
-    var dw3 = DeviceMatrix[DType.float32, NUM_CLASSES, HIDDEN2](ctx)
-    var db3 = DeviceMatrix[DType.float32, NUM_CLASSES, 1](ctx)
+    var dw1 = DeviceMatrix[.float32, IMG_PIXELS, HIDDEN1](ctx)
+    var db1 = DeviceMatrix[.float32, HIDDEN1, 1](ctx)
+    var dw2 = DeviceMatrix[.float32, HIDDEN1, HIDDEN2](ctx)
+    var db2 = DeviceMatrix[.float32, HIDDEN2, 1](ctx)
+    var dw3 = DeviceMatrix[.float32, NUM_CLASSES, HIDDEN2](ctx)
+    var db3 = DeviceMatrix[.float32, NUM_CLASSES, 1](ctx)
 
-    var x_b = DeviceMatrix[DType.float32, BATCH_SIZE, IMG_PIXELS](ctx)
-    var a1 = DeviceMatrix[DType.float32, BATCH_SIZE, HIDDEN1](ctx)
-    var a2 = DeviceMatrix[DType.float32, BATCH_SIZE, HIDDEN2](ctx)
-    var z3 = DeviceMatrix[DType.float32, BATCH_SIZE, NUM_CLASSES](ctx)
-    var dz3 = DeviceMatrix[DType.float32, BATCH_SIZE, NUM_CLASSES](ctx)
-    var dz2 = DeviceMatrix[DType.float32, BATCH_SIZE, HIDDEN2](ctx)
-    var dz1 = DeviceMatrix[DType.float32, BATCH_SIZE, HIDDEN1](ctx)
-    var labels_dev = DeviceMatrix[DType.int32, BATCH_SIZE, 1](ctx)
+    var x_b = DeviceMatrix[.float32, BATCH_SIZE, IMG_PIXELS](ctx)
+    var a1 = DeviceMatrix[.float32, BATCH_SIZE, HIDDEN1](ctx)
+    var a2 = DeviceMatrix[.float32, BATCH_SIZE, HIDDEN2](ctx)
+    var z3 = DeviceMatrix[.float32, BATCH_SIZE, NUM_CLASSES](ctx)
+    var dz3 = DeviceMatrix[.float32, BATCH_SIZE, NUM_CLASSES](ctx)
+    var dz2 = DeviceMatrix[.float32, BATCH_SIZE, HIDDEN2](ctx)
+    var dz1 = DeviceMatrix[.float32, BATCH_SIZE, HIDDEN1](ctx)
+    var labels_dev = DeviceMatrix[.int32, BATCH_SIZE, 1](ctx)
 
-    var a1_eval = DeviceMatrix[DType.float32, GPU_EVAL_BATCH, HIDDEN1](ctx)
-    var a2_eval = DeviceMatrix[DType.float32, GPU_EVAL_BATCH, HIDDEN2](ctx)
-    var z3_eval = DeviceMatrix[DType.float32, GPU_EVAL_BATCH, NUM_CLASSES](ctx)
+    var a1_eval = DeviceMatrix[.float32, GPU_EVAL_BATCH, HIDDEN1](ctx)
+    var a2_eval = DeviceMatrix[.float32, GPU_EVAL_BATCH, HIDDEN2](ctx)
+    var z3_eval = DeviceMatrix[.float32, GPU_EVAL_BATCH, NUM_CLASSES](ctx)
 
-    var indices_dev = DeviceMatrix[DType.int32, TRAIN_SPLIT, 1](ctx)
-    var epoch_loss_dev = DeviceMatrix[DType.float32, 1, 1](ctx, fill=0.0)
-    var epoch_correct_dev = DeviceMatrix[DType.int32, 1, 1](ctx, fill=0)
-    var val_correct_dev = DeviceMatrix[DType.int32, 1, 1](ctx, fill=0)
-    var val_preds_dev = DeviceMatrix[DType.int32, VAL_SPLIT, 1](ctx)
-    var test_preds_dev = DeviceMatrix[DType.int32, TEST_ROWS, 1](ctx)
+    var indices_dev = DeviceMatrix[.int32, TRAIN_SPLIT, 1](ctx)
+    var epoch_loss_dev = DeviceMatrix[.float32, 1, 1](ctx, fill=0.0)
+    var epoch_correct_dev = DeviceMatrix[.int32, 1, 1](ctx, fill=0)
+    var val_correct_dev = DeviceMatrix[.int32, 1, 1](ctx, fill=0)
+    var val_preds_dev = DeviceMatrix[.int32, VAL_SPLIT, 1](ctx)
+    var test_preds_dev = DeviceMatrix[.int32, TEST_ROWS, 1](ctx)
 
     var indices = List[Int32](capacity=TRAIN_SPLIT)
     for i in range(TRAIN_SPLIT):

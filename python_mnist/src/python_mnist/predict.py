@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 
 from max.driver import CPU
+from max.tensor import Tensor
 import numpy as np
 
 from python_mnist.data import preprocess_image_for_mnist, render_ascii
@@ -24,8 +25,6 @@ def predict_image(
     device = select_device(device_pref)
     pixels_2d, orig_size = preprocess_image_for_mnist(image_path)
     eval_fn = load_mlp_for_inference(str(weights_path), batch_size=1, device=device)
-
-    from max.tensor import Tensor
 
     xb = Tensor.from_dlpack(pixels_2d).to(device)
     logits_t, preds_t = eval_fn(xb)

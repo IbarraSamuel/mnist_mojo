@@ -7,7 +7,7 @@ from max.driver import CPU, Accelerator, Device, accelerator_count
 from max.dtype import DType
 from max.graph import TensorType
 from max.nn import Linear, Module
-from max.tensor import Tensor, default_dtype
+from max.tensor import Tensor, default_device, default_dtype
 import numpy as np
 
 IMG_PIXELS = 784
@@ -307,10 +307,12 @@ def save_weights_npz(path: str, params: list[Tensor]) -> None:
 
 def load_mlp_for_inference(weights_path: str, batch_size: int, device: Device):
     """Loads `.npz` weights into `MnistMLP` and compiles it on MAX."""
-    mlp = MnistMLP()
+    with F.lazy(), default_device(device):
+        mlp = MnistMLP()
+        eval_wrapper = MnistEvalWrapper(mlp)
     with np.load(weights_path) as data:
-        state_dict = {k: data[k].astype(np.float32) for k in data.files}
-    mlp.load_state_dict(state_dict)
-    mlp = mlp.to(device)
-    eval_wrapper = MnistEvalWrapper(mlp).to(device)
-    return eval_wrapper.compile(TensorType(DType.float32, [batch_size, IMG_PIXELS], device))
+        state_dict = {f"mlp.{k}": data[k].astype(np.float32) for k in data.files}
+    return eval_wrapper.compile(
+        TensorType(DType.float32, [batch_size, IMG_PIXELS], device),
+        weights=state_dict,
+    )

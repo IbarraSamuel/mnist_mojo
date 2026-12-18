@@ -17,7 +17,7 @@ def _append_i32_le(mut buf: List[Byte], val: Int32):
 
 
 @inline(.always)
-def _read_i32_le(bytes: Span[Byte, _], offset: Int) -> Int32:
+def _read_i32_le(bytes: ImmSpan[Byte, _], offset: Int) -> Int32:
     var b0 = UInt32(bytes[offset])
     var b1 = UInt32(bytes[offset + 1]) << 8
     var b2 = UInt32(bytes[offset + 2]) << 16
@@ -39,7 +39,7 @@ def _append_f32_slice(mut buf: List[Byte], src: List[Float32]):
 
 @inline(.always)
 def _read_f32_slice(
-    bytes: Span[Byte, _], offset: Int, count: Int, mut dst: List[Float32]
+    bytes: ImmSpan[Byte, _], offset: Int, count: Int, mut dst: List[Float32]
 ):
     var byte_len = count * 4
     unsafe_memcpy(

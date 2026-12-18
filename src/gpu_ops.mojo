@@ -1,5 +1,5 @@
 from std.collections import Array
-from std.math import align_up, ceildiv, divmod, exp, log, max, sqrt
+from std.math import align_up, ceildiv, exp, log, sqrt
 from max.gpu import (
     WARP_SIZE,
     block_dim,
@@ -26,12 +26,15 @@ comptime TILE_SIZE = 16
 comptime BIG_TILE = 32
 comptime BLOCK_1D = 256
 comptime HOST_WARP_ALIGN = 64
-comptime GPU_EPILOGUE_NONE = 0
-comptime GPU_EPILOGUE_BIAS = 1
-comptime GPU_EPILOGUE_BIAS_RELU = 2
-comptime GPU_EPILOGUE_BIAS_ROW = 3
-comptime GPU_EPILOGUE_BIAS_ROW_RELU = 4
-comptime GPU_EPILOGUE_RELU_MASK = 5
+
+
+enum GPUEpilogue:
+    case none
+    case bias
+    case bias_relu
+    case bias_row
+    case bias_row_relu
+    case relu_mask
 
 
 def matmul_nn_kernel[
@@ -39,21 +42,25 @@ def matmul_nn_kernel[
     M: Int,
     N: Int,
     K: Int,
-    epilogue: Int = GPU_EPILOGUE_NONE,
+    epilogue: GPUEpilogue = .none,
     A_ROWS: Int = M,
     BIAS_LEN: Int = M,
 ](
     a: ImmTileTensor[
-        dtype, type_of(row_major[A_ROWS, K]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[A_ROWS, K]()), ImmUnsafeUntrackedOrigin
     ],
-    b: ImmTileTensor[dtype, type_of(row_major[K, N]()), ImmUntrackedOrigin],
+    b: ImmTileTensor[
+        dtype, type_of(row_major[K, N]()), ImmUnsafeUntrackedOrigin
+    ],
     bias: ImmTileTensor[
-        dtype, type_of(row_major[BIAS_LEN, 1]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[BIAS_LEN, 1]()), ImmUnsafeUntrackedOrigin
     ],
     mask_act: ImmTileTensor[
-        dtype, type_of(row_major[M, N]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[M, N]()), ImmUnsafeUntrackedOrigin
     ],
-    c: MutTileTensor[dtype, type_of(row_major[M, N]()), MutUntrackedOrigin],
+    c: MutTileTensor[
+        dtype, type_of(row_major[M, N]()), MutUnsafeUntrackedOrigin
+    ],
     a_row_offset: Int32 = 0,
 ):
     """Tiled matrix multiplication: C = A @ B (+ optional fused bias / ReLU / mask).
@@ -78,14 +85,14 @@ def matmul_nn_kernel[
     var a_row = row if row_off_zero else Int(a_row_offset) + row
 
     # +1 column padding eliminates shared-memory bank conflicts on column reads.
-    var sa = stack_allocation[dtype, address_space=.SHARED](
+    var sa = stack_allocation[dtype, address_space=.shared](
         row_major[TILE_SIZE, TILE_SIZE + 1]()
     )
-    var sb = stack_allocation[dtype, address_space=.SHARED](
+    var sb = stack_allocation[dtype, address_space=.shared](
         row_major[TILE_SIZE, TILE_SIZE + 1]()
     )
 
-    var acc: c.ElementType = 0.0
+    var acc: Scalar[dtype] = 0.0
 
     for k_base in range(0, k_full_end, TILE_SIZE):
         comptime if m_div and row_off_zero:
@@ -132,26 +139,23 @@ def matmul_nn_kernel[
 
     @inline(.always)
     def write_out(
-        val: c.ElementType,
+        val: Scalar[dtype],
     ) {imm row, imm col, imm bias, imm mask_act, imm c}:
         var out = val
-        comptime if epilogue == GPU_EPILOGUE_BIAS:
-            out = out + rebind[c.ElementType](bias[row, 0])
-        elif epilogue == GPU_EPILOGUE_BIAS_RELU:
-            out = max(
-                out + rebind[c.ElementType](bias[row, 0]),
-                c.ElementType(0.0),
-            )
-        elif epilogue == GPU_EPILOGUE_BIAS_ROW:
-            out = out + rebind[c.ElementType](bias[col, 0])
-        elif epilogue == GPU_EPILOGUE_BIAS_ROW_RELU:
-            out = max(
-                out + rebind[c.ElementType](bias[col, 0]),
-                c.ElementType(0.0),
-            )
-        elif epilogue == GPU_EPILOGUE_RELU_MASK:
-            if rebind[Scalar[dtype]](mask_act[row, col]) <= 0.0:
-                out = c.ElementType(0.0)
+        comptime match epilogue:
+            case .none:
+                pass
+            case .bias:
+                out = out + bias[row, 0]
+            case .bias_relu:
+                out = max(out + bias[row, 0], Scalar[dtype](0.0))
+            case .bias_row:
+                out = out + bias[col, 0]
+            case .bias_row_relu:
+                out = max(out + bias[col, 0], Scalar[dtype](0.0))
+            case .relu_mask:
+                if mask_act[row, col] <= 0.0:
+                    out = 0.0
         c[row, col] = out
 
     comptime if m_div and n_div:
@@ -166,21 +170,25 @@ def matmul_nn_32x32_kernel[
     M: Int,
     N: Int,
     K: Int,
-    epilogue: Int = GPU_EPILOGUE_NONE,
+    epilogue: GPUEpilogue = .none,
     A_ROWS: Int = M,
     BIAS_LEN: Int = M,
 ](
     a: ImmTileTensor[
-        dtype, type_of(row_major[A_ROWS, K]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[A_ROWS, K]()), ImmUnsafeUntrackedOrigin
     ],
-    b: ImmTileTensor[dtype, type_of(row_major[K, N]()), ImmUntrackedOrigin],
+    b: ImmTileTensor[
+        dtype, type_of(row_major[K, N]()), ImmUnsafeUntrackedOrigin
+    ],
     bias: ImmTileTensor[
-        dtype, type_of(row_major[BIAS_LEN, 1]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[BIAS_LEN, 1]()), ImmUnsafeUntrackedOrigin
     ],
     mask_act: ImmTileTensor[
-        dtype, type_of(row_major[M, N]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[M, N]()), ImmUnsafeUntrackedOrigin
     ],
-    c: MutTileTensor[dtype, type_of(row_major[M, N]()), MutUntrackedOrigin],
+    c: MutTileTensor[
+        dtype, type_of(row_major[M, N]()), MutUnsafeUntrackedOrigin
+    ],
     a_row_offset: Int32 = 0,
 ):
     """32x32 output-tiled matmul (16x16 threads, 2x2 register micro-tile)."""
@@ -206,17 +214,17 @@ def matmul_nn_32x32_kernel[
     var a_row0 = row0 if row_off_zero else Int(a_row_offset) + row0
     var a_row1 = row1 if row_off_zero else Int(a_row_offset) + row1
 
-    var sa = stack_allocation[dtype, address_space=.SHARED](
+    var sa = stack_allocation[dtype, address_space=.shared](
         row_major[BIG_TILE, TILE_SIZE + 1]()
     )
-    var sb = stack_allocation[dtype, address_space=.SHARED](
+    var sb = stack_allocation[dtype, address_space=.shared](
         row_major[TILE_SIZE, BIG_TILE + 1]()
     )
 
-    var acc00: c.ElementType = 0.0
-    var acc01: c.ElementType = 0.0
-    var acc10: c.ElementType = 0.0
-    var acc11: c.ElementType = 0.0
+    var acc00: Scalar[dtype] = 0.0
+    var acc01: Scalar[dtype] = 0.0
+    var acc10: Scalar[dtype] = 0.0
+    var acc11: Scalar[dtype] = 0.0
 
     for k_base in range(0, k_full_end, TILE_SIZE):
         comptime if m_div and row_off_zero:
@@ -225,21 +233,21 @@ def matmul_nn_32x32_kernel[
         else:
             sa[ty, tx] = a[a_row0, k_base + tx] if (
                 row0 < M and a_row0 < A_ROWS
-            ) else c.ElementType(0.0)
+            ) else Scalar[dtype](0.0)
             sa[ty + TILE_SIZE, tx] = a[a_row1, k_base + tx] if (
                 row1 < M and a_row1 < A_ROWS
-            ) else c.ElementType(0.0)
+            ) else Scalar[dtype](0.0)
 
         comptime if n_div:
             sb[ty, tx] = b[k_base + ty, col0]
             sb[ty, tx + TILE_SIZE] = b[k_base + ty, col1]
         else:
-            sb[ty, tx] = b[k_base + ty, col0] if col0 < N else c.ElementType(
+            sb[ty, tx] = b[k_base + ty, col0] if col0 < N else Scalar[dtype](
                 0.0
             )
             sb[ty, tx + TILE_SIZE] = b[
                 k_base + ty, col1
-            ] if col1 < N else c.ElementType(0.0)
+            ] if col1 < N else Scalar[dtype](0.0)
 
         barrier()
 
@@ -261,16 +269,16 @@ def matmul_nn_32x32_kernel[
         var k_valid_y = k_base + ty < K
         sa[ty, tx] = a[a_row0, k_base + tx] if (
             row0 < M and a_row0 < A_ROWS and k_valid_x
-        ) else c.ElementType(0.0)
+        ) else Scalar[dtype](0.0)
         sa[ty + TILE_SIZE, tx] = a[a_row1, k_base + tx] if (
             row1 < M and a_row1 < A_ROWS and k_valid_x
-        ) else c.ElementType(0.0)
+        ) else Scalar[dtype](0.0)
         sb[ty, tx] = b[k_base + ty, col0] if (
             k_valid_y and col0 < N
-        ) else c.ElementType(0.0)
+        ) else Scalar[dtype](0.0)
         sb[ty, tx + TILE_SIZE] = b[k_base + ty, col1] if (
             k_valid_y and col1 < N
-        ) else c.ElementType(0.0)
+        ) else Scalar[dtype](0.0)
 
         barrier()
 
@@ -288,26 +296,23 @@ def matmul_nn_32x32_kernel[
 
     @inline(.always)
     def write_cell(
-        r: Int, c_idx: Int, val: c.ElementType
+        r: Int, c_idx: Int, val: Scalar[dtype]
     ) {imm bias, imm mask_act, imm c}:
         var out = val
-        comptime if epilogue == GPU_EPILOGUE_BIAS:
-            out = out + rebind[c.ElementType](bias[r, 0])
-        elif epilogue == GPU_EPILOGUE_BIAS_RELU:
-            out = max(
-                out + rebind[c.ElementType](bias[r, 0]),
-                c.ElementType(0.0),
-            )
-        elif epilogue == GPU_EPILOGUE_BIAS_ROW:
-            out = out + rebind[c.ElementType](bias[c_idx, 0])
-        elif epilogue == GPU_EPILOGUE_BIAS_ROW_RELU:
-            out = max(
-                out + rebind[c.ElementType](bias[c_idx, 0]),
-                c.ElementType(0.0),
-            )
-        elif epilogue == GPU_EPILOGUE_RELU_MASK:
-            if rebind[Scalar[dtype]](mask_act[r, c_idx]) <= 0.0:
-                out = c.ElementType(0.0)
+        comptime match epilogue:
+            case .none:
+                pass
+            case .bias:
+                out = out + bias[r, 0]
+            case .bias_relu:
+                out = max(out + bias[r, 0], Scalar[dtype](0.0))
+            case .bias_row:
+                out = out + bias[c_idx, 0]
+            case .bias_row_relu:
+                out = max(out + bias[c_idx, 0], Scalar[dtype](0.0))
+            case .relu_mask:
+                if mask_act[r, c_idx] <= 0.0:
+                    out = 0.0
         c[r, c_idx] = out
 
     comptime if m_div and n_div:
@@ -333,12 +338,20 @@ def matmul_nt_kernel[
     M: Int,
     N: Int,
     K: Int,
-    epilogue: Int = GPU_EPILOGUE_NONE,
+    epilogue: GPUEpilogue = .none,
 ](
-    a: ImmTileTensor[dtype, type_of(row_major[M, K]()), ImmUntrackedOrigin],
-    b: ImmTileTensor[dtype, type_of(row_major[N, K]()), ImmUntrackedOrigin],
-    bias: ImmTileTensor[dtype, type_of(row_major[N, 1]()), ImmUntrackedOrigin],
-    c: MutTileTensor[dtype, type_of(row_major[M, N]()), MutUntrackedOrigin],
+    a: ImmTileTensor[
+        dtype, type_of(row_major[M, K]()), ImmUnsafeUntrackedOrigin
+    ],
+    b: ImmTileTensor[
+        dtype, type_of(row_major[N, K]()), ImmUnsafeUntrackedOrigin
+    ],
+    bias: ImmTileTensor[
+        dtype, type_of(row_major[N, 1]()), ImmUnsafeUntrackedOrigin
+    ],
+    c: MutTileTensor[
+        dtype, type_of(row_major[M, N]()), MutUnsafeUntrackedOrigin
+    ],
     scale: Scalar[dtype],
 ):
     """Tiled matrix multiplication: C = scale * (A @ B.T) (+ optional row bias).
@@ -359,14 +372,14 @@ def matmul_nt_kernel[
     var row = block_idx.y * TILE_SIZE + ty
     var col = block_idx.x * TILE_SIZE + tx
 
-    var sa = stack_allocation[dtype, address_space=.SHARED](
+    var sa = stack_allocation[dtype, address_space=.shared](
         row_major[TILE_SIZE, TILE_SIZE + 1]()
     )
-    var sb = stack_allocation[dtype, address_space=.SHARED](
+    var sb = stack_allocation[dtype, address_space=.shared](
         row_major[TILE_SIZE, TILE_SIZE + 1]()
     )
 
-    var acc: c.ElementType = 0.0
+    var acc: Scalar[dtype] = 0.0
 
     for k_base in range(0, k_full_end, TILE_SIZE):
         comptime if m_div:
@@ -417,11 +430,11 @@ def matmul_nt_kernel[
 
     @inline(.always)
     def write_nt(
-        val: c.ElementType,
+        val: Scalar[dtype],
     ) {imm row, imm col, imm bias, imm c, imm scale}:
         var out = val * scale
-        comptime if epilogue == GPU_EPILOGUE_BIAS_ROW:
-            out = out + rebind[c.ElementType](bias[col, 0])
+        comptime if epilogue == .bias_row:
+            out = out + bias[col, 0]
         c[row, col] = out
 
     comptime if m_div and n_div:
@@ -439,12 +452,18 @@ def matmul_tn_kernel[
     has_relu_mask: Bool = False,
     has_scale: Bool = False,
 ](
-    a: ImmTileTensor[dtype, type_of(row_major[K, M]()), ImmUntrackedOrigin],
-    b: ImmTileTensor[dtype, type_of(row_major[K, N]()), ImmUntrackedOrigin],
-    mask_act: ImmTileTensor[
-        dtype, type_of(row_major[M, N]()), ImmUntrackedOrigin
+    a: ImmTileTensor[
+        dtype, type_of(row_major[K, M]()), ImmUnsafeUntrackedOrigin
     ],
-    c: MutTileTensor[dtype, type_of(row_major[M, N]()), MutUntrackedOrigin],
+    b: ImmTileTensor[
+        dtype, type_of(row_major[K, N]()), ImmUnsafeUntrackedOrigin
+    ],
+    mask_act: ImmTileTensor[
+        dtype, type_of(row_major[M, N]()), ImmUnsafeUntrackedOrigin
+    ],
+    c: MutTileTensor[
+        dtype, type_of(row_major[M, N]()), MutUnsafeUntrackedOrigin
+    ],
     scale: Scalar[dtype] = 1.0,
 ):
     """Tiled matrix multiplication: C = scale * (A.T @ B) (with optional ReLU backward mask).
@@ -465,14 +484,14 @@ def matmul_tn_kernel[
     var row = block_idx.y * TILE_SIZE + ty
     var col = block_idx.x * TILE_SIZE + tx
 
-    var sa = stack_allocation[dtype, address_space=.SHARED](
+    var sa = stack_allocation[dtype, address_space=.shared](
         row_major[TILE_SIZE, TILE_SIZE + 1]()
     )
-    var sb = stack_allocation[dtype, address_space=.SHARED](
+    var sb = stack_allocation[dtype, address_space=.shared](
         row_major[TILE_SIZE, TILE_SIZE + 1]()
     )
 
-    var acc: c.ElementType = 0.0
+    var acc: Scalar[dtype] = 0.0
 
     for k_base in range(0, k_full_end, TILE_SIZE):
         var a_row = k_base + ty
@@ -523,10 +542,10 @@ def matmul_tn_kernel[
 
     @inline(.always)
     def write_tn(
-        val: c.ElementType,
+        val: Scalar[dtype],
     ) {imm row, imm col, imm mask_act, imm c, imm scale}:
         comptime if has_relu_mask:
-            if rebind[Scalar[dtype]](mask_act[row, col]) <= 0.0:
+            if mask_act[row, col] <= 0.0:
                 c[row, col] = 0.0
                 return
         comptime if has_scale:
@@ -549,12 +568,18 @@ def matmul_tn_32x32_kernel[
     has_relu_mask: Bool = False,
     has_scale: Bool = False,
 ](
-    a: ImmTileTensor[dtype, type_of(row_major[K, M]()), ImmUntrackedOrigin],
-    b: ImmTileTensor[dtype, type_of(row_major[K, N]()), ImmUntrackedOrigin],
-    mask_act: ImmTileTensor[
-        dtype, type_of(row_major[M, N]()), ImmUntrackedOrigin
+    a: ImmTileTensor[
+        dtype, type_of(row_major[K, M]()), ImmUnsafeUntrackedOrigin
     ],
-    c: MutTileTensor[dtype, type_of(row_major[M, N]()), MutUntrackedOrigin],
+    b: ImmTileTensor[
+        dtype, type_of(row_major[K, N]()), ImmUnsafeUntrackedOrigin
+    ],
+    mask_act: ImmTileTensor[
+        dtype, type_of(row_major[M, N]()), ImmUnsafeUntrackedOrigin
+    ],
+    c: MutTileTensor[
+        dtype, type_of(row_major[M, N]()), MutUnsafeUntrackedOrigin
+    ],
     scale: Scalar[dtype] = 1.0,
 ):
     """32x32 output-tiled TN matmul (16x16 threads, coalesced loads, 2x2 registers).
@@ -579,37 +604,37 @@ def matmul_tn_32x32_kernel[
     var col0 = n_base + tx
     var col1 = col0 + TILE_SIZE
 
-    var sa = stack_allocation[dtype, address_space=.SHARED](
+    var sa = stack_allocation[dtype, address_space=.shared](
         row_major[TILE_SIZE, BIG_TILE + 1]()
     )
-    var sb = stack_allocation[dtype, address_space=.SHARED](
+    var sb = stack_allocation[dtype, address_space=.shared](
         row_major[TILE_SIZE, BIG_TILE + 1]()
     )
 
-    var acc00: c.ElementType = 0.0
-    var acc01: c.ElementType = 0.0
-    var acc10: c.ElementType = 0.0
-    var acc11: c.ElementType = 0.0
+    var acc00: Scalar[dtype] = 0.0
+    var acc01: Scalar[dtype] = 0.0
+    var acc10: Scalar[dtype] = 0.0
+    var acc11: Scalar[dtype] = 0.0
 
     for k_base in range(0, k_full_end, TILE_SIZE):
         var ak = k_base + ty
         comptime if m_div:
-            sa[ty, tx] = a[ak, row0]
-            sa[ty, tx + TILE_SIZE] = a[ak, row1]
+            sa[ty, tx] = a[ak, m_base + tx]
+            sa[ty, tx + TILE_SIZE] = a[ak, m_base + TILE_SIZE + tx]
         else:
-            sa[ty, tx] = a[ak, m_base + tx] if (
-                m_base + tx < M
-            ) else c.ElementType(0.0)
+            sa[ty, tx] = a[ak, m_base + tx] if (m_base + tx < M) else Scalar[
+                dtype
+            ](0.0)
             sa[ty, tx + TILE_SIZE] = a[ak, m_base + TILE_SIZE + tx] if (
                 m_base + TILE_SIZE + tx < M
-            ) else c.ElementType(0.0)
+            ) else Scalar[dtype](0.0)
 
         comptime if n_div:
             sb[ty, tx] = b[ak, col0]
             sb[ty, tx + TILE_SIZE] = b[ak, col1]
         else:
-            sb[ty, tx] = b[ak, col0] if col0 < N else c.ElementType(0.0)
-            sb[ty, tx + TILE_SIZE] = b[ak, col1] if col1 < N else c.ElementType(
+            sb[ty, tx] = b[ak, col0] if col0 < N else Scalar[dtype](0.0)
+            sb[ty, tx + TILE_SIZE] = b[ak, col1] if col1 < N else Scalar[dtype](
                 0.0
             )
 
@@ -633,16 +658,16 @@ def matmul_tn_32x32_kernel[
         var k_valid = ak < K
         var ac0 = m_base + tx
         var ac1 = ac0 + TILE_SIZE
-        sa[ty, tx] = a[ak, ac0] if (k_valid and ac0 < M) else c.ElementType(0.0)
+        sa[ty, tx] = a[ak, ac0] if (k_valid and ac0 < M) else Scalar[dtype](0.0)
         sa[ty, tx + TILE_SIZE] = a[ak, ac1] if (
             k_valid and ac1 < M
-        ) else c.ElementType(0.0)
-        sb[ty, tx] = b[ak, col0] if (k_valid and col0 < N) else c.ElementType(
+        ) else Scalar[dtype](0.0)
+        sb[ty, tx] = b[ak, col0] if (k_valid and col0 < N) else Scalar[dtype](
             0.0
         )
         sb[ty, tx + TILE_SIZE] = b[ak, col1] if (
             k_valid and col1 < N
-        ) else c.ElementType(0.0)
+        ) else Scalar[dtype](0.0)
 
         barrier()
 
@@ -660,10 +685,10 @@ def matmul_tn_32x32_kernel[
 
     @inline(.always)
     def write_tn32(
-        r: Int, c_idx: Int, val: c.ElementType
+        r: Int, c_idx: Int, val: Scalar[dtype]
     ) {imm mask_act, imm c, imm scale}:
         comptime if has_relu_mask:
-            if rebind[Scalar[dtype]](mask_act[r, c_idx]) <= 0.0:
+            if mask_act[r, c_idx] <= 0.0:
                 c[r, c_idx] = 0.0
                 return
         comptime if has_scale:
@@ -693,13 +718,13 @@ def add_bias_relu_kernel[
     dtype: DType, rows: Int, cols: Int
 ](
     z: MutTileTensor[
-        dtype, type_of(row_major[rows, cols]()), MutUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), MutUnsafeUntrackedOrigin
     ],
     bias: ImmTileTensor[
-        dtype, type_of(row_major[rows, 1]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[rows, 1]()), ImmUnsafeUntrackedOrigin
     ],
     a: MutTileTensor[
-        dtype, type_of(row_major[rows, cols]()), MutUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), MutUnsafeUntrackedOrigin
     ],
 ):
     """Computes Z[r, c] += bias[r] and A[r, c] = max(Z[r, c], 0)."""
@@ -709,19 +734,19 @@ def add_bias_relu_kernel[
     var row = global_idx.y
     var col = global_idx.x
     if row < rows and col < cols:
-        var val = z[row, col] + rebind[z.ElementType](bias[row, 0])
+        var val = z[row, col] + bias[row, 0]
         z[row, col] = val
-        a[row, col] = max(val, z.ElementType(0.0))
+        a[row, col] = max(val, Scalar[dtype](0.0))
 
 
 def add_bias_kernel[
     dtype: DType, rows: Int, cols: Int
 ](
     z: MutTileTensor[
-        dtype, type_of(row_major[rows, cols]()), MutUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), MutUnsafeUntrackedOrigin
     ],
     bias: ImmTileTensor[
-        dtype, type_of(row_major[rows, 1]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[rows, 1]()), ImmUnsafeUntrackedOrigin
     ],
 ):
     """Computes Z[r, c] += bias[r] in-place."""
@@ -729,17 +754,17 @@ def add_bias_kernel[
     var row = global_idx.y
     var col = global_idx.x
     if row < rows and col < cols:
-        z[row, col] = z[row, col] + rebind[z.ElementType](bias[row, 0])
+        z[row, col] = z[row, col] + bias[row, 0]
 
 
 def softmax_col_kernel[
     dtype: DType, rows: Int, cols: Int
 ](
     z: ImmTileTensor[
-        dtype, type_of(row_major[rows, cols]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), ImmUnsafeUntrackedOrigin
     ],
     a: MutTileTensor[
-        dtype, type_of(row_major[rows, cols]()), MutUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), MutUnsafeUntrackedOrigin
     ],
 ):
     """Per-column numerically stable softmax using register caching when small.
@@ -754,10 +779,10 @@ def softmax_col_kernel[
 
     comptime if rows <= 32:
         var vals = Array[Scalar[dtype], rows](uninitialized=True)
-        vals[0] = rebind[Scalar[dtype]](z[0, col])
+        vals[0] = z[0, col]
         var col_max = vals[0]
         comptime for r in range(1, rows):
-            var v = rebind[Scalar[dtype]](z[r, col])
+            var v = z[r, col]
             vals[r] = v
             col_max = max(col_max, v)
 
@@ -769,16 +794,16 @@ def softmax_col_kernel[
 
         var inv_sum = Scalar[dtype](1.0) / sum_exp
         comptime for r in range(rows):
-            a[r, col] = rebind[a.ElementType](vals[r] * inv_sum)
+            a[r, col] = vals[r] * inv_sum
     else:
-        var col_max = rebind[Scalar[dtype]](z[0, col])
+        var col_max = z[0, col]
         for r in range(1, rows):
-            col_max = max(col_max, rebind[Scalar[dtype]](z[r, col]))
+            col_max = max(col_max, z[r, col])
 
         var sum_exp: Scalar[dtype] = 0.0
         for r in range(rows):
-            var e_val = exp(rebind[Scalar[dtype]](z[r, col]) - col_max)
-            a[r, col] = rebind[a.ElementType](e_val)
+            var e_val = exp(z[r, col] - col_max)
+            a[r, col] = e_val
             sum_exp += e_val
 
         var inv_sum = Scalar[dtype](1.0) / sum_exp
@@ -790,16 +815,16 @@ def softmax_ce_grad_kernel[
     dtype: DType, rows: Int, cols: Int
 ](
     a2: ImmTileTensor[
-        dtype, type_of(row_major[rows, cols]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), ImmUnsafeUntrackedOrigin
     ],
     labels: ImmTileTensor[
-        DType.int32, type_of(row_major[cols, 1]()), ImmUntrackedOrigin
+        .int32, type_of(row_major[cols, 1]()), ImmUnsafeUntrackedOrigin
     ],
     dz2: MutTileTensor[
-        dtype, type_of(row_major[rows, cols]()), MutUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), MutUnsafeUntrackedOrigin
     ],
     losses: MutTileTensor[
-        dtype, type_of(row_major[cols, 1]()), MutUntrackedOrigin
+        dtype, type_of(row_major[cols, 1]()), MutUnsafeUntrackedOrigin
     ],
 ):
     """Computes dZ2 = A2 - one_hot(labels) and per-sample cross-entropy loss."""
@@ -818,23 +843,23 @@ def softmax_ce_grad_kernel[
 
     var lbl = Int(labels[col, 0])
     for r in range(rows):
-        var p = rebind[Scalar[dtype]](a2[r, col])
+        var p = a2[r, col]
         if r == lbl:
-            dz2[r, col] = rebind[dz2.ElementType](p - Scalar[dtype](1.0))
+            dz2[r, col] = p - Scalar[dtype](1.0)
             var clamped = max(p, Scalar[dtype](1e-7))
-            losses[col, 0] = rebind[losses.ElementType](-log(clamped))
+            losses[col, 0] = -log(clamped)
         else:
-            dz2[r, col] = rebind[dz2.ElementType](p)
+            dz2[r, col] = p
 
 
 def relu_backward_mask_kernel[
     dtype: DType, rows: Int, cols: Int
 ](
     z: ImmTileTensor[
-        dtype, type_of(row_major[rows, cols]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), ImmUnsafeUntrackedOrigin
     ],
     dz: MutTileTensor[
-        dtype, type_of(row_major[rows, cols]()), MutUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), MutUnsafeUntrackedOrigin
     ],
 ):
     """Computes dZ = dZ * (Z > 0) in-place using 1D indexing."""
@@ -849,7 +874,7 @@ def relu_backward_mask_kernel[
             col = 0
         else:
             row, col = divmod(tid, cols)
-        if rebind[Scalar[dtype]](z[row, col]) <= 0.0:
+        if z[row, col] <= 0.0:
             dz[row, col] = 0.0
 
 
@@ -857,7 +882,7 @@ def scale_kernel[
     dtype: DType, rows: Int, cols: Int
 ](
     m: MutTileTensor[
-        dtype, type_of(row_major[rows, cols]()), MutUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), MutUnsafeUntrackedOrigin
     ],
     scale: Scalar[dtype],
 ):
@@ -879,10 +904,10 @@ def sum_axis1_scaled_kernel[
     dtype: DType, rows: Int, cols: Int, block_threads: Int
 ](
     m: ImmTileTensor[
-        dtype, type_of(row_major[rows, cols]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), ImmUnsafeUntrackedOrigin
     ],
     out_v: MutTileTensor[
-        dtype, type_of(row_major[rows, 1]()), MutUntrackedOrigin
+        dtype, type_of(row_major[rows, 1]()), MutUnsafeUntrackedOrigin
     ],
     scale: Scalar[dtype],
 ):
@@ -896,40 +921,40 @@ def sum_axis1_scaled_kernel[
     var local_sum: Scalar[dtype] = 0.0
     var c = tid
     while c < cols:
-        local_sum += rebind[Scalar[dtype]](m[row, c])
+        local_sum += m[row, c]
         c += block_threads
 
     var warp_sum = warp.sum(local_sum)
     comptime num_warps = block_threads // WARP_SIZE
     comptime if num_warps <= 1:
         if tid == 0:
-            out_v[row, 0] = rebind[out_v.ElementType](warp_sum * scale)
+            out_v[row, 0] = warp_sum * scale
     else:
-        var shared = stack_allocation[dtype, address_space=.SHARED](
+        var shared = stack_allocation[dtype, address_space=.shared](
             row_major[num_warps]()
         )
         var wid = tid // WARP_SIZE
         if lane_id() == 0:
-            shared[wid] = rebind[shared.ElementType](warp_sum)
+            shared[wid] = warp_sum
         barrier()
         if tid == 0:
             var total: Scalar[dtype] = 0.0
             comptime for w in range(num_warps):
-                total += rebind[Scalar[dtype]](shared[w])
-            out_v[row, 0] = rebind[out_v.ElementType](total * scale)
+                total += shared[w]
+            out_v[row, 0] = total * scale
 
 
 def sgd_momentum_kernel[
     dtype: DType, rows: Int, cols: Int
 ](
     param: MutTileTensor[
-        dtype, type_of(row_major[rows, cols]()), MutUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), MutUnsafeUntrackedOrigin
     ],
     grad: ImmTileTensor[
-        dtype, type_of(row_major[rows, cols]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), ImmUnsafeUntrackedOrigin
     ],
     vel: MutTileTensor[
-        dtype, type_of(row_major[rows, cols]()), MutUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), MutUnsafeUntrackedOrigin
     ],
     lr: Scalar[dtype],
     momentum: Scalar[dtype],
@@ -947,42 +972,50 @@ def sgd_momentum_kernel[
             col = 0
         else:
             row, col = divmod(tid, cols)
-        var v = momentum * rebind[Scalar[dtype]](vel[row, col]) + rebind[
-            Scalar[dtype]
-        ](grad[row, col])
-        vel[row, col] = rebind[vel.ElementType](v)
-        param[row, col] = rebind[param.ElementType](
-            rebind[Scalar[dtype]](param[row, col]) - lr * v
-        )
+        var v = momentum * vel[row, col] + grad[row, col]
+        vel[row, col] = v
+        param[row, col] = param[row, col] - lr * v
 
 
 def sgd_momentum_mlp_kernel[
     dtype: DType, W1R: Int, W1C: Int, B1N: Int, W2R: Int, W2C: Int, B2N: Int
 ](
     w1: MutTileTensor[
-        dtype, type_of(row_major[W1R, W1C]()), MutUntrackedOrigin
+        dtype, type_of(row_major[W1R, W1C]()), MutUnsafeUntrackedOrigin
     ],
     dw1: ImmTileTensor[
-        dtype, type_of(row_major[W1R, W1C]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[W1R, W1C]()), ImmUnsafeUntrackedOrigin
     ],
     vw1: MutTileTensor[
-        dtype, type_of(row_major[W1R, W1C]()), MutUntrackedOrigin
+        dtype, type_of(row_major[W1R, W1C]()), MutUnsafeUntrackedOrigin
     ],
-    b1: MutTileTensor[dtype, type_of(row_major[B1N, 1]()), MutUntrackedOrigin],
-    db1: ImmTileTensor[dtype, type_of(row_major[B1N, 1]()), ImmUntrackedOrigin],
-    vb1: MutTileTensor[dtype, type_of(row_major[B1N, 1]()), MutUntrackedOrigin],
+    b1: MutTileTensor[
+        dtype, type_of(row_major[B1N, 1]()), MutUnsafeUntrackedOrigin
+    ],
+    db1: ImmTileTensor[
+        dtype, type_of(row_major[B1N, 1]()), ImmUnsafeUntrackedOrigin
+    ],
+    vb1: MutTileTensor[
+        dtype, type_of(row_major[B1N, 1]()), MutUnsafeUntrackedOrigin
+    ],
     w2: MutTileTensor[
-        dtype, type_of(row_major[W2R, W2C]()), MutUntrackedOrigin
+        dtype, type_of(row_major[W2R, W2C]()), MutUnsafeUntrackedOrigin
     ],
     dw2: ImmTileTensor[
-        dtype, type_of(row_major[W2R, W2C]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[W2R, W2C]()), ImmUnsafeUntrackedOrigin
     ],
     vw2: MutTileTensor[
-        dtype, type_of(row_major[W2R, W2C]()), MutUntrackedOrigin
+        dtype, type_of(row_major[W2R, W2C]()), MutUnsafeUntrackedOrigin
     ],
-    b2: MutTileTensor[dtype, type_of(row_major[B2N, 1]()), MutUntrackedOrigin],
-    db2: ImmTileTensor[dtype, type_of(row_major[B2N, 1]()), ImmUntrackedOrigin],
-    vb2: MutTileTensor[dtype, type_of(row_major[B2N, 1]()), MutUntrackedOrigin],
+    b2: MutTileTensor[
+        dtype, type_of(row_major[B2N, 1]()), MutUnsafeUntrackedOrigin
+    ],
+    db2: ImmTileTensor[
+        dtype, type_of(row_major[B2N, 1]()), ImmUnsafeUntrackedOrigin
+    ],
+    vb2: MutTileTensor[
+        dtype, type_of(row_major[B2N, 1]()), MutUnsafeUntrackedOrigin
+    ],
     lr: Scalar[dtype],
     momentum: Scalar[dtype],
 ):
@@ -1017,41 +1050,25 @@ def sgd_momentum_mlp_kernel[
 
     if tid < off_b1:
         var r, c = divmod(tid, W1C)
-        var v = momentum * rebind[Scalar[dtype]](vw1[r, c]) + rebind[
-            Scalar[dtype]
-        ](dw1[r, c])
-        vw1[r, c] = rebind[vw1.ElementType](v)
-        w1[r, c] = rebind[w1.ElementType](
-            rebind[Scalar[dtype]](w1[r, c]) - lr * v
-        )
+        var v = momentum * vw1[r, c] + dw1[r, c]
+        vw1[r, c] = v
+        w1[r, c] = w1[r, c] - lr * v
     elif tid < off_w2:
         var r = tid - off_b1
-        var v = momentum * rebind[Scalar[dtype]](vb1[r, 0]) + rebind[
-            Scalar[dtype]
-        ](db1[r, 0])
-        vb1[r, 0] = rebind[vb1.ElementType](v)
-        b1[r, 0] = rebind[b1.ElementType](
-            rebind[Scalar[dtype]](b1[r, 0]) - lr * v
-        )
+        var v = momentum * vb1[r, 0] + db1[r, 0]
+        vb1[r, 0] = v
+        b1[r, 0] = b1[r, 0] - lr * v
     elif tid < off_b2:
         var idx = tid - off_w2
         var r, c = divmod(idx, W2C)
-        var v = momentum * rebind[Scalar[dtype]](vw2[r, c]) + rebind[
-            Scalar[dtype]
-        ](dw2[r, c])
-        vw2[r, c] = rebind[vw2.ElementType](v)
-        w2[r, c] = rebind[w2.ElementType](
-            rebind[Scalar[dtype]](w2[r, c]) - lr * v
-        )
+        var v = momentum * vw2[r, c] + dw2[r, c]
+        vw2[r, c] = v
+        w2[r, c] = w2[r, c] - lr * v
     else:
         var r = tid - off_b2
-        var v = momentum * rebind[Scalar[dtype]](vb2[r, 0]) + rebind[
-            Scalar[dtype]
-        ](db2[r, 0])
-        vb2[r, 0] = rebind[vb2.ElementType](v)
-        b2[r, 0] = rebind[b2.ElementType](
-            rebind[Scalar[dtype]](b2[r, 0]) - lr * v
-        )
+        var v = momentum * vb2[r, 0] + db2[r, 0]
+        vb2[r, 0] = v
+        b2[r, 0] = b2[r, 0] - lr * v
 
 
 @inline(.always)
@@ -1180,10 +1197,10 @@ def argmax_axis0_kernel[
     dtype: DType, rows: Int, cols: Int
 ](
     probs: ImmTileTensor[
-        dtype, type_of(row_major[rows, cols]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), ImmUnsafeUntrackedOrigin
     ],
     preds: MutTileTensor[
-        DType.int32, type_of(row_major[cols, 1]()), MutUntrackedOrigin
+        .int32, type_of(row_major[cols, 1]()), MutUnsafeUntrackedOrigin
     ],
 ):
     """Per-column argmax over axis 0 with zero write races."""
@@ -1193,9 +1210,9 @@ def argmax_axis0_kernel[
         return
 
     var best_r = Int32(0)
-    var best_v = rebind[Scalar[dtype]](probs[0, col])
+    var best_v = probs[0, col]
     for r in range(1, rows):
-        var v = rebind[Scalar[dtype]](probs[r, col])
+        var v = probs[r, col]
         if v > best_v:
             best_v = v
             best_r = Int32(r)
@@ -1208,7 +1225,7 @@ def _launch_matmul_nn[
     M: Int,
     N: Int,
     K: Int,
-    epilogue: Int,
+    epilogue: GPUEpilogue,
     A_ROWS: Int,
     BIAS_LEN: Int,
 ](
@@ -1265,7 +1282,7 @@ def gpu_matmul_nn[
     b: DeviceMatrix[dtype, K, N],
     mut c: DeviceMatrix[dtype, M, N],
 ) raises:
-    _launch_matmul_nn[dtype, M, N, K, GPU_EPILOGUE_NONE, M, M](
+    _launch_matmul_nn[dtype, M, N, K, .none, M, M](
         ctx, a, b, a.buffer, a.buffer, c
     )
 
@@ -1280,7 +1297,7 @@ def gpu_matmul_nn_bias[
     bias: DeviceMatrix[dtype, M, 1],
     mut c: DeviceMatrix[dtype, M, N],
 ) raises:
-    _launch_matmul_nn[dtype, M, N, K, GPU_EPILOGUE_BIAS, M, M](
+    _launch_matmul_nn[dtype, M, N, K, .bias, M, M](
         ctx, a, b, bias.buffer, a.buffer, c
     )
 
@@ -1295,7 +1312,7 @@ def gpu_matmul_nn_bias_relu[
     bias: DeviceMatrix[dtype, M, 1],
     mut c: DeviceMatrix[dtype, M, N],
 ) raises:
-    _launch_matmul_nn[dtype, M, N, K, GPU_EPILOGUE_BIAS_RELU, M, M](
+    _launch_matmul_nn[dtype, M, N, K, .bias_relu, M, M](
         ctx, a, b, bias.buffer, a.buffer, c
     )
 
@@ -1310,7 +1327,7 @@ def gpu_matmul_nn_bias_row_relu[
     bias: DeviceMatrix[dtype, N, 1],
     mut c: DeviceMatrix[dtype, M, N],
 ) raises:
-    _launch_matmul_nn[dtype, M, N, K, GPU_EPILOGUE_BIAS_ROW_RELU, M, N](
+    _launch_matmul_nn[dtype, M, N, K, .bias_row_relu, M, N](
         ctx, a, b, bias.buffer, a.buffer, c
     )
 
@@ -1326,7 +1343,7 @@ def gpu_matmul_nn_offset_bias_row_relu[
     bias: DeviceMatrix[dtype, N, 1],
     mut c: DeviceMatrix[dtype, M, N],
 ) raises:
-    _launch_matmul_nn[dtype, M, N, K, GPU_EPILOGUE_BIAS_ROW_RELU, A_ROWS, N](
+    _launch_matmul_nn[dtype, M, N, K, .bias_row_relu, A_ROWS, N](
         ctx, a, b, bias.buffer, a.buffer, c, Int32(a_row_offset)
     )
 
@@ -1341,7 +1358,7 @@ def gpu_matmul_nn_relu_mask[
     mask_act: DeviceMatrix[dtype, M, N],
     mut c: DeviceMatrix[dtype, M, N],
 ) raises:
-    _launch_matmul_nn[dtype, M, N, K, GPU_EPILOGUE_RELU_MASK, M, M](
+    _launch_matmul_nn[dtype, M, N, K, .relu_mask, M, M](
         ctx, a, b, a.buffer, mask_act.buffer, c
     )
 
@@ -1356,7 +1373,7 @@ def gpu_matmul_nt[
     mut c: DeviceMatrix[dtype, M, N],
     scale: Scalar[dtype] = 1.0,
 ) raises:
-    comptime kernel = matmul_nt_kernel[dtype, M, N, K, GPU_EPILOGUE_NONE]
+    comptime kernel = matmul_nt_kernel[dtype, M, N, K, .none]
     var ta = TileTensor(a.buffer, a.layout)
     var tb = TileTensor(b.buffer, b.layout)
     var tdummy = TileTensor(a.buffer, row_major[N, 1]())
@@ -1382,7 +1399,7 @@ def gpu_matmul_nt_bias_row[
     bias: DeviceMatrix[dtype, N, 1],
     mut c: DeviceMatrix[dtype, M, N],
 ) raises:
-    comptime kernel = matmul_nt_kernel[dtype, M, N, K, GPU_EPILOGUE_BIAS_ROW]
+    comptime kernel = matmul_nt_kernel[dtype, M, N, K, .bias_row]
     var ta = TileTensor(a.buffer, a.layout)
     var tb = TileTensor(b.buffer, b.layout)
     var tbias = TileTensor(bias.buffer, bias.layout)
@@ -1555,7 +1572,7 @@ def gpu_softmax_ce_grad[
 ](
     ctx: DeviceContext,
     a2: DeviceMatrix[dtype, rows, cols],
-    labels: DeviceMatrix[DType.int32, cols, 1],
+    labels: DeviceMatrix[.int32, cols, 1],
     mut dz2: DeviceMatrix[dtype, rows, cols],
     mut losses: DeviceMatrix[dtype, cols, 1],
 ) raises -> Scalar[dtype]:
@@ -1677,7 +1694,7 @@ def gpu_argmax_axis0[
 ](
     ctx: DeviceContext,
     probs: DeviceMatrix[dtype, rows, cols],
-    mut preds: DeviceMatrix[DType.int32, cols, 1],
+    mut preds: DeviceMatrix[.int32, cols, 1],
 ) raises:
     comptime kernel = argmax_axis0_kernel[dtype, rows, cols]
     comptime block = min(BLOCK_1D, align_up(cols, HOST_WARP_ALIGN))
@@ -1697,22 +1714,22 @@ def gather_batch_cols_kernel[
     x_all: ImmTileTensor[
         dtype,
         type_of(row_major[total_samples, num_features]()),
-        ImmUntrackedOrigin,
+        ImmUnsafeUntrackedOrigin,
     ],
     y_all: ImmTileTensor[
-        DType.int32, type_of(row_major[total_samples, 1]()), ImmUntrackedOrigin
+        .int32, type_of(row_major[total_samples, 1]()), ImmUnsafeUntrackedOrigin
     ],
     indices: ImmTileTensor[
-        DType.int32, type_of(row_major[total_samples, 1]()), ImmUntrackedOrigin
+        .int32, type_of(row_major[total_samples, 1]()), ImmUnsafeUntrackedOrigin
     ],
     batch_start: Int32,
     x_batch: MutTileTensor[
         dtype,
         type_of(row_major[num_features, batch_size]()),
-        MutUntrackedOrigin,
+        MutUnsafeUntrackedOrigin,
     ],
     y_batch: MutTileTensor[
-        DType.int32, type_of(row_major[batch_size, 1]()), MutUntrackedOrigin
+        .int32, type_of(row_major[batch_size, 1]()), MutUnsafeUntrackedOrigin
     ],
 ):
     """Gathers shuffled mini-batch samples on GPU into (num_features, batch_size).
@@ -1728,9 +1745,7 @@ def gather_batch_cols_kernel[
     var feat = global_idx.y
     if col < batch_size and feat < num_features:
         var sample_idx = Int(indices[Int(batch_start) + col, 0])
-        x_batch[feat, col] = rebind[x_batch.ElementType](
-            x_all[sample_idx, feat]
-        )
+        x_batch[feat, col] = x_all[sample_idx, feat]
         if feat == 0:
             y_batch[col, 0] = y_all[sample_idx, 0]
 
@@ -1741,13 +1756,13 @@ def gather_eval_cols_kernel[
     x_all: ImmTileTensor[
         dtype,
         type_of(row_major[total_samples, num_features]()),
-        ImmUntrackedOrigin,
+        ImmUnsafeUntrackedOrigin,
     ],
     start_idx: Int32,
     x_batch: MutTileTensor[
         dtype,
         type_of(row_major[num_features, batch_size]()),
-        MutUntrackedOrigin,
+        MutUnsafeUntrackedOrigin,
     ],
 ):
     """Gathers contiguous eval samples on GPU into (num_features, batch_size).
@@ -1757,28 +1772,30 @@ def gather_eval_cols_kernel[
     var feat = global_idx.y
     if col < batch_size and feat < num_features:
         var sample_idx = Int(start_idx) + col
-        x_batch[feat, col] = rebind[x_batch.ElementType](
-            x_all[sample_idx, feat]
-        )
+        x_batch[feat, col] = x_all[sample_idx, feat]
 
 
 def softmax_ce_grad_metrics_kernel[
     dtype: DType, num_classes: Int, batch_size: Int, block_threads: Int
 ](
     z2: ImmTileTensor[
-        dtype, type_of(row_major[num_classes, batch_size]()), ImmUntrackedOrigin
+        dtype,
+        type_of(row_major[num_classes, batch_size]()),
+        ImmUnsafeUntrackedOrigin,
     ],
     labels: ImmTileTensor[
-        DType.int32, type_of(row_major[batch_size, 1]()), ImmUntrackedOrigin
+        .int32, type_of(row_major[batch_size, 1]()), ImmUnsafeUntrackedOrigin
     ],
     dz2: MutTileTensor[
-        dtype, type_of(row_major[num_classes, batch_size]()), MutUntrackedOrigin
+        dtype,
+        type_of(row_major[num_classes, batch_size]()),
+        MutUnsafeUntrackedOrigin,
     ],
     epoch_loss: MutTileTensor[
-        dtype, type_of(row_major[1, 1]()), MutUntrackedOrigin
+        dtype, type_of(row_major[1, 1]()), MutUnsafeUntrackedOrigin
     ],
     epoch_correct: MutTileTensor[
-        DType.int32, type_of(row_major[1, 1]()), MutUntrackedOrigin
+        .int32, type_of(row_major[1, 1]()), MutUnsafeUntrackedOrigin
     ],
 ):
     """Fused softmax, CE loss, gradient dZ2, and correct count in registers + warp reductions.
@@ -1803,11 +1820,11 @@ def softmax_ce_grad_metrics_kernel[
     if tid < batch_size:
         var lbl = Int(labels[tid, 0])
         var vals = Array[Scalar[dtype], num_classes](uninitialized=True)
-        vals[0] = rebind[Scalar[dtype]](z2[0, tid])
+        vals[0] = z2[0, tid]
         var col_max = vals[0]
         var best_r = 0
         comptime for r in range(1, num_classes):
-            var v = rebind[Scalar[dtype]](z2[r, tid])
+            var v = z2[r, tid]
             vals[r] = v
             if v > col_max:
                 col_max = v
@@ -1823,10 +1840,10 @@ def softmax_ce_grad_metrics_kernel[
         comptime for r in range(num_classes):
             var p = vals[r] * inv_sum
             if r == lbl:
-                dz2[r, tid] = rebind[dz2.ElementType](p - Scalar[dtype](1.0))
+                dz2[r, tid] = p - Scalar[dtype](1.0)
                 my_loss = -log(max(p, Scalar[dtype](1e-7)))
             else:
-                dz2[r, tid] = rebind[dz2.ElementType](p)
+                dz2[r, tid] = p
 
         if best_r == lbl:
             my_correct = 1
@@ -1836,20 +1853,18 @@ def softmax_ce_grad_metrics_kernel[
 
     comptime if num_warps <= 1:
         if tid == 0:
-            epoch_loss[0, 0] = epoch_loss[0, 0] + rebind[
-                epoch_loss.ElementType
-            ](warp_loss * inv_batch)
+            epoch_loss[0, 0] = epoch_loss[0, 0] + warp_loss * inv_batch
             epoch_correct[0, 0] = epoch_correct[0, 0] + warp_correct
     else:
-        var s_loss = stack_allocation[dtype, address_space=.SHARED](
+        var s_loss = stack_allocation[dtype, address_space=.shared](
             row_major[num_warps]()
         )
-        var s_correct = stack_allocation[DType.int32, address_space=.SHARED](
+        var s_correct = stack_allocation[.int32, address_space=.shared](
             row_major[num_warps]()
         )
         var wid = tid // WARP_SIZE
         if lane_id() == 0:
-            s_loss[wid] = rebind[s_loss.ElementType](warp_loss)
+            s_loss[wid] = warp_loss
             s_correct[wid] = warp_correct
         barrier()
 
@@ -1857,11 +1872,9 @@ def softmax_ce_grad_metrics_kernel[
             var total_loss: Scalar[dtype] = 0.0
             var total_correct: Int32 = 0
             comptime for w in range(num_warps):
-                total_loss += rebind[Scalar[dtype]](s_loss[w])
-                total_correct += rebind[Int32](s_correct[w])
-            epoch_loss[0, 0] = epoch_loss[0, 0] + rebind[
-                epoch_loss.ElementType
-            ](total_loss * inv_batch)
+                total_loss += s_loss[w]
+                total_correct += s_correct[w]
+            epoch_loss[0, 0] = epoch_loss[0, 0] + total_loss * inv_batch
             epoch_correct[0, 0] = epoch_correct[0, 0] + total_correct
 
 
@@ -1869,19 +1882,23 @@ def batch_ce_grad_metrics_kernel[
     dtype: DType, num_classes: Int, batch_size: Int, block_threads: Int
 ](
     a2: ImmTileTensor[
-        dtype, type_of(row_major[num_classes, batch_size]()), ImmUntrackedOrigin
+        dtype,
+        type_of(row_major[num_classes, batch_size]()),
+        ImmUnsafeUntrackedOrigin,
     ],
     labels: ImmTileTensor[
-        DType.int32, type_of(row_major[batch_size, 1]()), ImmUntrackedOrigin
+        .int32, type_of(row_major[batch_size, 1]()), ImmUnsafeUntrackedOrigin
     ],
     dz2: MutTileTensor[
-        dtype, type_of(row_major[num_classes, batch_size]()), MutUntrackedOrigin
+        dtype,
+        type_of(row_major[num_classes, batch_size]()),
+        MutUnsafeUntrackedOrigin,
     ],
     epoch_loss: MutTileTensor[
-        dtype, type_of(row_major[1, 1]()), MutUntrackedOrigin
+        dtype, type_of(row_major[1, 1]()), MutUnsafeUntrackedOrigin
     ],
     epoch_correct: MutTileTensor[
-        DType.int32, type_of(row_major[1, 1]()), MutUntrackedOrigin
+        .int32, type_of(row_major[1, 1]()), MutUnsafeUntrackedOrigin
     ],
 ):
     """Fused dZ2 = A2 - one_hot(labels), batch loss, and batch correct count."""
@@ -1905,18 +1922,18 @@ def batch_ce_grad_metrics_kernel[
     if tid < batch_size:
         var lbl = Int(labels[tid, 0])
         var best_r = 0
-        var best_v = rebind[Scalar[dtype]](a2[0, tid])
+        var best_v = a2[0, tid]
 
         comptime for r in range(num_classes):
-            var p = rebind[Scalar[dtype]](a2[r, tid])
+            var p = a2[r, tid]
             if p > best_v:
                 best_v = p
                 best_r = r
             if r == lbl:
-                dz2[r, tid] = rebind[dz2.ElementType](p - Scalar[dtype](1.0))
+                dz2[r, tid] = p - Scalar[dtype](1.0)
                 my_loss = -log(max(p, Scalar[dtype](1e-7)))
             else:
-                dz2[r, tid] = rebind[dz2.ElementType](p)
+                dz2[r, tid] = p
 
         if best_r == lbl:
             my_correct = 1
@@ -1926,20 +1943,18 @@ def batch_ce_grad_metrics_kernel[
 
     comptime if num_warps <= 1:
         if tid == 0:
-            epoch_loss[0, 0] = epoch_loss[0, 0] + rebind[
-                epoch_loss.ElementType
-            ](warp_loss * inv_batch)
+            epoch_loss[0, 0] = epoch_loss[0, 0] + warp_loss * inv_batch
             epoch_correct[0, 0] = epoch_correct[0, 0] + warp_correct
     else:
-        var s_loss = stack_allocation[dtype, address_space=.SHARED](
+        var s_loss = stack_allocation[dtype, address_space=.shared](
             row_major[num_warps]()
         )
-        var s_correct = stack_allocation[DType.int32, address_space=.SHARED](
+        var s_correct = stack_allocation[.int32, address_space=.shared](
             row_major[num_warps]()
         )
         var wid = tid // WARP_SIZE
         if lane_id() == 0:
-            s_loss[wid] = rebind[s_loss.ElementType](warp_loss)
+            s_loss[wid] = warp_loss
             s_correct[wid] = warp_correct
         barrier()
 
@@ -1947,11 +1962,9 @@ def batch_ce_grad_metrics_kernel[
             var total_loss: Scalar[dtype] = 0.0
             var total_correct: Int32 = 0
             comptime for w in range(num_warps):
-                total_loss += rebind[Scalar[dtype]](s_loss[w])
-                total_correct += rebind[Int32](s_correct[w])
-            epoch_loss[0, 0] = epoch_loss[0, 0] + rebind[
-                epoch_loss.ElementType
-            ](total_loss * inv_batch)
+                total_loss += s_loss[w]
+                total_correct += s_correct[w]
+            epoch_loss[0, 0] = epoch_loss[0, 0] + total_loss * inv_batch
             epoch_correct[0, 0] = epoch_correct[0, 0] + total_correct
 
 
@@ -1964,17 +1977,19 @@ def eval_argmax_count_kernel[
     block_threads: Int,
 ](
     probs: ImmTileTensor[
-        dtype, type_of(row_major[num_classes, batch_size]()), ImmUntrackedOrigin
+        dtype,
+        type_of(row_major[num_classes, batch_size]()),
+        ImmUnsafeUntrackedOrigin,
     ],
     labels: ImmTileTensor[
-        DType.int32, type_of(row_major[total_samples, 1]()), ImmUntrackedOrigin
+        .int32, type_of(row_major[total_samples, 1]()), ImmUnsafeUntrackedOrigin
     ],
     offset: Int32,
     out_preds: MutTileTensor[
-        DType.int32, type_of(row_major[total_samples, 1]()), MutUntrackedOrigin
+        .int32, type_of(row_major[total_samples, 1]()), MutUnsafeUntrackedOrigin
     ],
     total_correct: MutTileTensor[
-        DType.int32, type_of(row_major[1, 1]()), MutUntrackedOrigin
+        .int32, type_of(row_major[1, 1]()), MutUnsafeUntrackedOrigin
     ],
 ):
     """Per-batch argmax and optional accuracy accumulation on GPU."""
@@ -1991,9 +2006,9 @@ def eval_argmax_count_kernel[
 
     if tid < batch_size:
         var best_r = Int32(0)
-        var best_v = rebind[Scalar[dtype]](probs[0, tid])
+        var best_v = probs[0, tid]
         comptime for r in range(1, num_classes):
-            var v = rebind[Scalar[dtype]](probs[r, tid])
+            var v = probs[r, tid]
             if v > best_v:
                 best_v = v
                 best_r = Int32(r)
@@ -2011,9 +2026,9 @@ def eval_argmax_count_kernel[
             if tid == 0:
                 total_correct[0, 0] = total_correct[0, 0] + warp_correct
         else:
-            var s_correct = stack_allocation[
-                DType.int32, address_space=.SHARED
-            ](row_major[num_warps]())
+            var s_correct = stack_allocation[.int32, address_space=.shared](
+                row_major[num_warps]()
+            )
             var wid = tid // WARP_SIZE
             if lane_id() == 0:
                 s_correct[wid] = warp_correct
@@ -2021,7 +2036,7 @@ def eval_argmax_count_kernel[
             if tid == 0:
                 var sum_c: Int32 = 0
                 comptime for w in range(num_warps):
-                    sum_c += rebind[Int32](s_correct[w])
+                    sum_c += s_correct[w]
                 total_correct[0, 0] = total_correct[0, 0] + sum_c
 
 
@@ -2031,11 +2046,11 @@ def gpu_gather_batch_cols[
 ](
     ctx: DeviceContext,
     x_all: DeviceMatrix[dtype, total_samples, num_features],
-    y_all: DeviceMatrix[DType.int32, total_samples, 1],
-    indices: DeviceMatrix[DType.int32, total_samples, 1],
+    y_all: DeviceMatrix[.int32, total_samples, 1],
+    indices: DeviceMatrix[.int32, total_samples, 1],
     batch_start: Int,
     mut x_batch: DeviceMatrix[dtype, num_features, batch_size],
-    mut y_batch: DeviceMatrix[DType.int32, batch_size, 1],
+    mut y_batch: DeviceMatrix[.int32, batch_size, 1],
 ) raises:
     comptime kernel = gather_batch_cols_kernel[
         dtype, total_samples, num_features, batch_size
@@ -2092,10 +2107,10 @@ def gpu_softmax_ce_grad_metrics[
 ](
     ctx: DeviceContext,
     z2: DeviceMatrix[dtype, num_classes, batch_size],
-    labels: DeviceMatrix[DType.int32, batch_size, 1],
+    labels: DeviceMatrix[.int32, batch_size, 1],
     mut dz2: DeviceMatrix[dtype, num_classes, batch_size],
     mut epoch_loss: DeviceMatrix[dtype, 1, 1],
-    mut epoch_correct: DeviceMatrix[DType.int32, 1, 1],
+    mut epoch_correct: DeviceMatrix[.int32, 1, 1],
 ) raises:
     comptime block_threads = min(
         BLOCK_1D, align_up(batch_size, HOST_WARP_ALIGN)
@@ -2125,10 +2140,10 @@ def gpu_batch_ce_grad_metrics[
 ](
     ctx: DeviceContext,
     a2: DeviceMatrix[dtype, num_classes, batch_size],
-    labels: DeviceMatrix[DType.int32, batch_size, 1],
+    labels: DeviceMatrix[.int32, batch_size, 1],
     mut dz2: DeviceMatrix[dtype, num_classes, batch_size],
     mut epoch_loss: DeviceMatrix[dtype, 1, 1],
-    mut epoch_correct: DeviceMatrix[DType.int32, 1, 1],
+    mut epoch_correct: DeviceMatrix[.int32, 1, 1],
 ) raises:
     comptime block_threads = min(
         BLOCK_1D, align_up(batch_size, HOST_WARP_ALIGN)
@@ -2162,10 +2177,10 @@ def gpu_eval_argmax_count[
 ](
     ctx: DeviceContext,
     probs: DeviceMatrix[dtype, num_classes, batch_size],
-    labels: DeviceMatrix[DType.int32, total_samples, 1],
+    labels: DeviceMatrix[.int32, total_samples, 1],
     offset: Int,
-    mut out_preds: DeviceMatrix[DType.int32, total_samples, 1],
-    mut total_correct: DeviceMatrix[DType.int32, 1, 1],
+    mut out_preds: DeviceMatrix[.int32, total_samples, 1],
+    mut total_correct: DeviceMatrix[.int32, 1, 1],
 ) raises:
     comptime block_threads = min(
         BLOCK_1D, align_up(batch_size, HOST_WARP_ALIGN)
@@ -2192,11 +2207,11 @@ def sum_axis0_scaled_kernel[
     dtype: DType, rows: Int, cols: Int
 ](
     m: ImmTileTensor[
-        dtype, type_of(row_major[rows, cols]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), ImmUnsafeUntrackedOrigin
     ],
     scale: Scalar[dtype],
     out_v: MutTileTensor[
-        dtype, type_of(row_major[cols, 1]()), MutUntrackedOrigin
+        dtype, type_of(row_major[cols, 1]()), MutUnsafeUntrackedOrigin
     ],
 ):
     """Coalesced column-sum: out_v[col, 0] = scale * sum_r m[r, col]."""
@@ -2207,8 +2222,8 @@ def sum_axis0_scaled_kernel[
 
     var acc: Scalar[dtype] = 0.0
     for r in range(rows):
-        acc += rebind[Scalar[dtype]](m[r, col])
-    out_v[col, 0] = rebind[out_v.ElementType](acc * scale)
+        acc += m[r, col]
+    out_v[col, 0] = acc * scale
 
 
 @inline(.always)
@@ -2239,22 +2254,22 @@ def gather_batch_rows_kernel[
     x_all: ImmTileTensor[
         dtype,
         type_of(row_major[total_samples, num_features]()),
-        ImmUntrackedOrigin,
+        ImmUnsafeUntrackedOrigin,
     ],
     y_all: ImmTileTensor[
-        DType.int32, type_of(row_major[total_samples, 1]()), ImmUntrackedOrigin
+        .int32, type_of(row_major[total_samples, 1]()), ImmUnsafeUntrackedOrigin
     ],
     indices: ImmTileTensor[
-        DType.int32, type_of(row_major[total_samples, 1]()), ImmUntrackedOrigin
+        .int32, type_of(row_major[total_samples, 1]()), ImmUnsafeUntrackedOrigin
     ],
     batch_start: Int32,
     x_batch: MutTileTensor[
         dtype,
         type_of(row_major[batch_size, num_features]()),
-        MutUntrackedOrigin,
+        MutUnsafeUntrackedOrigin,
     ],
     y_batch: MutTileTensor[
-        DType.int32, type_of(row_major[batch_size, 1]()), MutUntrackedOrigin
+        .int32, type_of(row_major[batch_size, 1]()), MutUnsafeUntrackedOrigin
     ],
 ):
     """Coalesced row-gather into sample-major batch (batch_size, num_features).
@@ -2276,7 +2291,7 @@ def gather_batch_rows_kernel[
         y_batch[b, 0] = y_all[src_row, 0]
 
     for feat in range(tid, num_features, BLOCK_1D):
-        x_batch[b, feat] = rebind[x_batch.ElementType](x_all[src_row, feat])
+        x_batch[b, feat] = x_all[src_row, feat]
 
 
 @inline(.always)
@@ -2285,11 +2300,11 @@ def gpu_gather_batch_rows[
 ](
     ctx: DeviceContext,
     x_all: DeviceMatrix[dtype, total_samples, num_features],
-    y_all: DeviceMatrix[DType.int32, total_samples, 1],
-    indices: DeviceMatrix[DType.int32, total_samples, 1],
+    y_all: DeviceMatrix[.int32, total_samples, 1],
+    indices: DeviceMatrix[.int32, total_samples, 1],
     batch_start: Int,
     mut x_batch: DeviceMatrix[dtype, batch_size, num_features],
-    mut y_batch: DeviceMatrix[DType.int32, batch_size, 1],
+    mut y_batch: DeviceMatrix[.int32, batch_size, 1],
 ) raises:
     comptime kernel = gather_batch_rows_kernel[
         dtype, total_samples, num_features, batch_size
@@ -2315,22 +2330,26 @@ def softmax_ce_grad_metrics_db_rows_kernel[
     dtype: DType, batch_size: Int, num_classes: Int, block_threads: Int
 ](
     z2: ImmTileTensor[
-        dtype, type_of(row_major[batch_size, num_classes]()), ImmUntrackedOrigin
+        dtype,
+        type_of(row_major[batch_size, num_classes]()),
+        ImmUnsafeUntrackedOrigin,
     ],
     labels: ImmTileTensor[
-        DType.int32, type_of(row_major[batch_size, 1]()), ImmUntrackedOrigin
+        .int32, type_of(row_major[batch_size, 1]()), ImmUnsafeUntrackedOrigin
     ],
     dz2: MutTileTensor[
-        dtype, type_of(row_major[batch_size, num_classes]()), MutUntrackedOrigin
+        dtype,
+        type_of(row_major[batch_size, num_classes]()),
+        MutUnsafeUntrackedOrigin,
     ],
     db2: MutTileTensor[
-        dtype, type_of(row_major[num_classes, 1]()), MutUntrackedOrigin
+        dtype, type_of(row_major[num_classes, 1]()), MutUnsafeUntrackedOrigin
     ],
     epoch_loss: MutTileTensor[
-        dtype, type_of(row_major[1, 1]()), MutUntrackedOrigin
+        dtype, type_of(row_major[1, 1]()), MutUnsafeUntrackedOrigin
     ],
     epoch_correct: MutTileTensor[
-        DType.int32, type_of(row_major[1, 1]()), MutUntrackedOrigin
+        .int32, type_of(row_major[1, 1]()), MutUnsafeUntrackedOrigin
     ],
 ):
     """Fused sample-major softmax, CE loss, dZ2, dB2, and batch accuracy."""
@@ -2353,11 +2372,11 @@ def softmax_ce_grad_metrics_db_rows_kernel[
 
     if tid < batch_size:
         var lbl = Int(labels[tid, 0])
-        grads[0] = rebind[Scalar[dtype]](z2[tid, 0])
+        grads[0] = z2[tid, 0]
         var row_max = grads[0]
         var best_c = 0
         comptime for c in range(1, num_classes):
-            var v = rebind[Scalar[dtype]](z2[tid, c])
+            var v = z2[tid, c]
             grads[c] = v
             if v > row_max:
                 row_max = v
@@ -2376,7 +2395,7 @@ def softmax_ce_grad_metrics_db_rows_kernel[
             if c == lbl:
                 my_loss = -log(max(p, Scalar[dtype](1e-7)))
             grads[c] = g
-            dz2[tid, c] = rebind[dz2.ElementType](g)
+            dz2[tid, c] = g
 
         if best_c == lbl:
             my_correct = 1
@@ -2388,49 +2407,45 @@ def softmax_ce_grad_metrics_db_rows_kernel[
         comptime for c in range(num_classes):
             var w_db = warp.sum(grads[c])
             if tid == 0:
-                db2[c, 0] = rebind[db2.ElementType](w_db * inv_batch)
+                db2[c, 0] = w_db * inv_batch
         if tid == 0:
-            epoch_loss[0, 0] = epoch_loss[0, 0] + rebind[
-                epoch_loss.ElementType
-            ](warp_loss * inv_batch)
+            epoch_loss[0, 0] = epoch_loss[0, 0] + warp_loss * inv_batch
             epoch_correct[0, 0] = epoch_correct[0, 0] + warp_correct
     else:
-        var s_loss = stack_allocation[dtype, address_space=.SHARED](
+        var s_loss = stack_allocation[dtype, address_space=.shared](
             row_major[num_warps]()
         )
-        var s_correct = stack_allocation[DType.int32, address_space=.SHARED](
+        var s_correct = stack_allocation[.int32, address_space=.shared](
             row_major[num_warps]()
         )
-        var s_db2 = stack_allocation[dtype, address_space=.SHARED](
+        var s_db2 = stack_allocation[dtype, address_space=.shared](
             row_major[num_warps, num_classes]()
         )
         var wid = tid // WARP_SIZE
         var lane = lane_id()
         if lane == 0:
-            s_loss[wid] = rebind[s_loss.ElementType](warp_loss)
+            s_loss[wid] = warp_loss
             s_correct[wid] = warp_correct
         comptime for c in range(num_classes):
             var w_db = warp.sum(grads[c])
             if lane == 0:
-                s_db2[wid, c] = rebind[s_db2.ElementType](w_db)
+                s_db2[wid, c] = w_db
         barrier()
 
         if tid == 0:
             var total_loss: Scalar[dtype] = 0.0
             var total_correct: Int32 = 0
             comptime for w in range(num_warps):
-                total_loss += rebind[Scalar[dtype]](s_loss[w])
-                total_correct += rebind[Int32](s_correct[w])
-            epoch_loss[0, 0] = epoch_loss[0, 0] + rebind[
-                epoch_loss.ElementType
-            ](total_loss * inv_batch)
+                total_loss += s_loss[w]
+                total_correct += s_correct[w]
+            epoch_loss[0, 0] = epoch_loss[0, 0] + total_loss * inv_batch
             epoch_correct[0, 0] = epoch_correct[0, 0] + total_correct
 
         if tid < num_classes:
             var total_db: Scalar[dtype] = 0.0
             comptime for w in range(num_warps):
-                total_db += rebind[Scalar[dtype]](s_db2[w, tid])
-            db2[tid, 0] = rebind[db2.ElementType](total_db * inv_batch)
+                total_db += s_db2[w, tid]
+            db2[tid, 0] = total_db * inv_batch
 
 
 @inline(.always)
@@ -2439,11 +2454,11 @@ def gpu_softmax_ce_grad_metrics_db_rows[
 ](
     ctx: DeviceContext,
     z2: DeviceMatrix[dtype, batch_size, num_classes],
-    labels: DeviceMatrix[DType.int32, batch_size, 1],
+    labels: DeviceMatrix[.int32, batch_size, 1],
     mut dz2: DeviceMatrix[dtype, batch_size, num_classes],
     mut db2: DeviceMatrix[dtype, num_classes, 1],
     mut epoch_loss: DeviceMatrix[dtype, 1, 1],
-    mut epoch_correct: DeviceMatrix[DType.int32, 1, 1],
+    mut epoch_correct: DeviceMatrix[.int32, 1, 1],
 ) raises:
     comptime block_threads = min(
         BLOCK_1D, align_up(batch_size, HOST_WARP_ALIGN)
@@ -2478,17 +2493,19 @@ def eval_argmax_rows_count_kernel[
     block_threads: Int,
 ](
     z2: ImmTileTensor[
-        dtype, type_of(row_major[batch_size, num_classes]()), ImmUntrackedOrigin
+        dtype,
+        type_of(row_major[batch_size, num_classes]()),
+        ImmUnsafeUntrackedOrigin,
     ],
     labels: ImmTileTensor[
-        DType.int32, type_of(row_major[total_samples, 1]()), ImmUntrackedOrigin
+        .int32, type_of(row_major[total_samples, 1]()), ImmUnsafeUntrackedOrigin
     ],
     offset: Int32,
     out_preds: MutTileTensor[
-        DType.int32, type_of(row_major[total_samples, 1]()), MutUntrackedOrigin
+        .int32, type_of(row_major[total_samples, 1]()), MutUnsafeUntrackedOrigin
     ],
     total_correct: MutTileTensor[
-        DType.int32, type_of(row_major[1, 1]()), MutUntrackedOrigin
+        .int32, type_of(row_major[1, 1]()), MutUnsafeUntrackedOrigin
     ],
 ):
     """Strided sample-major argmax and accuracy accumulation across eval batches.
@@ -2506,9 +2523,9 @@ def eval_argmax_rows_count_kernel[
 
     for b in range(tid, batch_size, block_threads):
         var best_c = Int32(0)
-        var best_v = rebind[Scalar[dtype]](z2[b, 0])
+        var best_v = z2[b, 0]
         comptime for c in range(1, num_classes):
-            var v = rebind[Scalar[dtype]](z2[b, c])
+            var v = z2[b, c]
             if v > best_v:
                 best_v = v
                 best_c = Int32(c)
@@ -2526,9 +2543,9 @@ def eval_argmax_rows_count_kernel[
             if tid == 0:
                 total_correct[0, 0] = total_correct[0, 0] + warp_correct
         else:
-            var s_correct = stack_allocation[
-                DType.int32, address_space=.SHARED
-            ](row_major[num_warps]())
+            var s_correct = stack_allocation[.int32, address_space=.shared](
+                row_major[num_warps]()
+            )
             var wid = tid // WARP_SIZE
             if lane_id() == 0:
                 s_correct[wid] = warp_correct
@@ -2536,7 +2553,7 @@ def eval_argmax_rows_count_kernel[
             if tid == 0:
                 var sum_c: Int32 = 0
                 comptime for w in range(num_warps):
-                    sum_c += rebind[Int32](s_correct[w])
+                    sum_c += s_correct[w]
                 total_correct[0, 0] = total_correct[0, 0] + sum_c
 
 
@@ -2550,10 +2567,10 @@ def gpu_eval_argmax_rows_count[
 ](
     ctx: DeviceContext,
     z2: DeviceMatrix[dtype, batch_size, num_classes],
-    labels: DeviceMatrix[DType.int32, total_samples, 1],
+    labels: DeviceMatrix[.int32, total_samples, 1],
     offset: Int,
-    mut out_preds: DeviceMatrix[DType.int32, total_samples, 1],
-    mut total_correct: DeviceMatrix[DType.int32, 1, 1],
+    mut out_preds: DeviceMatrix[.int32, total_samples, 1],
+    mut total_correct: DeviceMatrix[.int32, 1, 1],
 ) raises:
     comptime block_threads = min(
         BLOCK_1D, align_up(batch_size, HOST_WARP_ALIGN)
@@ -2587,23 +2604,23 @@ def gather_batch_rows_shifted_kernel[
     x_all: ImmTileTensor[
         dtype,
         type_of(row_major[total_samples, num_features]()),
-        ImmUntrackedOrigin,
+        ImmUnsafeUntrackedOrigin,
     ],
     y_all: ImmTileTensor[
-        DType.int32, type_of(row_major[total_samples, 1]()), ImmUntrackedOrigin
+        .int32, type_of(row_major[total_samples, 1]()), ImmUnsafeUntrackedOrigin
     ],
     indices: ImmTileTensor[
-        DType.int32, type_of(row_major[total_samples, 1]()), ImmUntrackedOrigin
+        .int32, type_of(row_major[total_samples, 1]()), ImmUnsafeUntrackedOrigin
     ],
     batch_start: Int32,
     seed_val: UInt32,
     x_batch: MutTileTensor[
         dtype,
         type_of(row_major[batch_size, num_features]()),
-        MutUntrackedOrigin,
+        MutUnsafeUntrackedOrigin,
     ],
     y_batch: MutTileTensor[
-        DType.int32, type_of(row_major[batch_size, 1]()), MutUntrackedOrigin
+        .int32, type_of(row_major[batch_size, 1]()), MutUnsafeUntrackedOrigin
     ],
 ):
     """Coalesced 28x28 row gather with per-sample +/-1 pixel shift augmentation.
@@ -2639,11 +2656,9 @@ def gather_batch_rows_shifted_kernel[
         var sr = r - dy
         var sc = c - dx
         if sr >= 0 and sr < 28 and sc >= 0 and sc < 28:
-            x_batch[b, feat] = rebind[x_batch.ElementType](
-                x_all[src_row, sr * 28 + sc]
-            )
+            x_batch[b, feat] = x_all[src_row, sr * 28 + sc]
         else:
-            x_batch[b, feat] = x_batch.ElementType(0.0)
+            x_batch[b, feat] = 0.0
 
 
 @inline(.always)
@@ -2652,12 +2667,12 @@ def gpu_gather_batch_rows_shifted[
 ](
     ctx: DeviceContext,
     x_all: DeviceMatrix[dtype, total_samples, num_features],
-    y_all: DeviceMatrix[DType.int32, total_samples, 1],
-    indices: DeviceMatrix[DType.int32, total_samples, 1],
+    y_all: DeviceMatrix[.int32, total_samples, 1],
+    indices: DeviceMatrix[.int32, total_samples, 1],
     batch_start: Int,
     seed_val: UInt32,
     mut x_batch: DeviceMatrix[dtype, batch_size, num_features],
-    mut y_batch: DeviceMatrix[DType.int32, batch_size, 1],
+    mut y_batch: DeviceMatrix[.int32, batch_size, 1],
 ) raises:
     comptime kernel = gather_batch_rows_shifted_kernel[
         dtype, total_samples, num_features, batch_size
@@ -2684,7 +2699,7 @@ def dropout_inplace_kernel[
     dtype: DType, rows: Int, cols: Int
 ](
     a: MutTileTensor[
-        dtype, type_of(row_major[rows, cols]()), MutUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), MutUnsafeUntrackedOrigin
     ],
     seed_val: UInt32,
     thresh: UInt32,
@@ -2702,11 +2717,9 @@ def dropout_inplace_kernel[
     h ^= h >> 17
     h ^= h << 5
     if h < thresh:
-        a[r, c] = rebind[a.ElementType](
-            rebind[Scalar[dtype]](a[r, c]) * inv_keep
-        )
+        a[r, c] = a[r, c] * inv_keep
     else:
-        a[r, c] = a.ElementType(0.0)
+        a[r, c] = 0.0
 
 
 @inline(.always)
@@ -2737,10 +2750,10 @@ def relu_mask_scale_inplace_kernel[
     dtype: DType, rows: Int, cols: Int
 ](
     dz: MutTileTensor[
-        dtype, type_of(row_major[rows, cols]()), MutUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), MutUnsafeUntrackedOrigin
     ],
     mask_act: ImmTileTensor[
-        dtype, type_of(row_major[rows, cols]()), ImmUntrackedOrigin
+        dtype, type_of(row_major[rows, cols]()), ImmUnsafeUntrackedOrigin
     ],
     scale: Scalar[dtype],
 ):
@@ -2751,12 +2764,10 @@ def relu_mask_scale_inplace_kernel[
     if tid >= total:
         return
     var r, c = divmod(tid, cols)
-    if rebind[Scalar[dtype]](mask_act[r, c]) > 0.0:
-        dz[r, c] = rebind[dz.ElementType](
-            rebind[Scalar[dtype]](dz[r, c]) * scale
-        )
+    if mask_act[r, c] > 0.0:
+        dz[r, c] = dz[r, c] * scale
     else:
-        dz[r, c] = dz.ElementType(0.0)
+        dz[r, c] = 0.0
 
 
 @inline(.always)
@@ -2785,22 +2796,26 @@ def softmax_ce_grad_metrics_smooth_db_rows_kernel[
     dtype: DType, batch_size: Int, num_classes: Int, block_threads: Int
 ](
     z2: ImmTileTensor[
-        dtype, type_of(row_major[batch_size, num_classes]()), ImmUntrackedOrigin
+        dtype,
+        type_of(row_major[batch_size, num_classes]()),
+        ImmUnsafeUntrackedOrigin,
     ],
     labels: ImmTileTensor[
-        DType.int32, type_of(row_major[batch_size, 1]()), ImmUntrackedOrigin
+        .int32, type_of(row_major[batch_size, 1]()), ImmUnsafeUntrackedOrigin
     ],
     dz2: MutTileTensor[
-        dtype, type_of(row_major[batch_size, num_classes]()), MutUntrackedOrigin
+        dtype,
+        type_of(row_major[batch_size, num_classes]()),
+        MutUnsafeUntrackedOrigin,
     ],
     db2: MutTileTensor[
-        dtype, type_of(row_major[num_classes, 1]()), MutUntrackedOrigin
+        dtype, type_of(row_major[num_classes, 1]()), MutUnsafeUntrackedOrigin
     ],
     epoch_loss: MutTileTensor[
-        dtype, type_of(row_major[1, 1]()), MutUntrackedOrigin
+        dtype, type_of(row_major[1, 1]()), MutUnsafeUntrackedOrigin
     ],
     epoch_correct: MutTileTensor[
-        DType.int32, type_of(row_major[1, 1]()), MutUntrackedOrigin
+        .int32, type_of(row_major[1, 1]()), MutUnsafeUntrackedOrigin
     ],
     smoothing: Scalar[dtype],
 ):
@@ -2827,11 +2842,11 @@ def softmax_ce_grad_metrics_smooth_db_rows_kernel[
 
     if tid < batch_size:
         var lbl = Int(labels[tid, 0])
-        grads[0] = rebind[Scalar[dtype]](z2[tid, 0])
+        grads[0] = z2[tid, 0]
         var row_max = grads[0]
         var best_c = 0
         comptime for c in range(1, num_classes):
-            var v = rebind[Scalar[dtype]](z2[tid, c])
+            var v = z2[tid, c]
             grads[c] = v
             if v > row_max:
                 row_max = v
@@ -2850,7 +2865,7 @@ def softmax_ce_grad_metrics_smooth_db_rows_kernel[
             my_loss -= target * log(max(p, Scalar[dtype](1e-7)))
             var g = (p - target) * inv_batch
             grads[c] = g
-            dz2[tid, c] = rebind[dz2.ElementType](g)
+            dz2[tid, c] = g
 
         if best_c == lbl:
             my_correct = 1
@@ -2862,49 +2877,45 @@ def softmax_ce_grad_metrics_smooth_db_rows_kernel[
         comptime for c in range(num_classes):
             var w_db = warp.sum(grads[c])
             if tid == 0:
-                db2[c, 0] = rebind[db2.ElementType](w_db)
+                db2[c, 0] = w_db
         if tid == 0:
-            epoch_loss[0, 0] = epoch_loss[0, 0] + rebind[
-                epoch_loss.ElementType
-            ](warp_loss * inv_batch)
+            epoch_loss[0, 0] = epoch_loss[0, 0] + warp_loss * inv_batch
             epoch_correct[0, 0] = epoch_correct[0, 0] + warp_correct
     else:
-        var s_loss = stack_allocation[dtype, address_space=.SHARED](
+        var s_loss = stack_allocation[dtype, address_space=.shared](
             row_major[num_warps]()
         )
-        var s_correct = stack_allocation[DType.int32, address_space=.SHARED](
+        var s_correct = stack_allocation[.int32, address_space=.shared](
             row_major[num_warps]()
         )
-        var s_db2 = stack_allocation[dtype, address_space=.SHARED](
+        var s_db2 = stack_allocation[dtype, address_space=.shared](
             row_major[num_warps, num_classes]()
         )
         var wid = tid // WARP_SIZE
         var lane = lane_id()
         if lane == 0:
-            s_loss[wid] = rebind[s_loss.ElementType](warp_loss)
+            s_loss[wid] = warp_loss
             s_correct[wid] = warp_correct
         comptime for c in range(num_classes):
             var w_db = warp.sum(grads[c])
             if lane == 0:
-                s_db2[wid, c] = rebind[s_db2.ElementType](w_db)
+                s_db2[wid, c] = w_db
         barrier()
 
         if tid == 0:
             var total_loss: Scalar[dtype] = 0.0
             var total_correct: Int32 = 0
             comptime for w in range(num_warps):
-                total_loss += rebind[Scalar[dtype]](s_loss[w])
-                total_correct += rebind[Int32](s_correct[w])
-            epoch_loss[0, 0] = epoch_loss[0, 0] + rebind[
-                epoch_loss.ElementType
-            ](total_loss * inv_batch)
+                total_loss += s_loss[w]
+                total_correct += s_correct[w]
+            epoch_loss[0, 0] = epoch_loss[0, 0] + total_loss * inv_batch
             epoch_correct[0, 0] = epoch_correct[0, 0] + total_correct
 
         if tid < num_classes:
             var total_db: Scalar[dtype] = 0.0
             comptime for w in range(num_warps):
-                total_db += rebind[Scalar[dtype]](s_db2[w, tid])
-            db2[tid, 0] = rebind[db2.ElementType](total_db)
+                total_db += s_db2[w, tid]
+            db2[tid, 0] = total_db
 
 
 @inline(.always)
@@ -2913,11 +2924,11 @@ def gpu_softmax_ce_grad_metrics_smooth_db_rows[
 ](
     ctx: DeviceContext,
     z2: DeviceMatrix[dtype, batch_size, num_classes],
-    labels: DeviceMatrix[DType.int32, batch_size, 1],
+    labels: DeviceMatrix[.int32, batch_size, 1],
     mut dz2: DeviceMatrix[dtype, batch_size, num_classes],
     mut db2: DeviceMatrix[dtype, num_classes, 1],
     mut epoch_loss: DeviceMatrix[dtype, 1, 1],
-    mut epoch_correct: DeviceMatrix[DType.int32, 1, 1],
+    mut epoch_correct: DeviceMatrix[.int32, 1, 1],
     smoothing: Scalar[dtype],
 ) raises:
     comptime block_threads = min(
@@ -2948,30 +2959,78 @@ def gpu_softmax_ce_grad_metrics_smooth_db_rows[
 def adamw_mlp3_kernel[
     dtype: DType, I: Int, H1: Int, H2: Int, C: Int
 ](
-    w1: MutTileTensor[dtype, type_of(row_major[I, H1]()), MutUntrackedOrigin],
-    dw1: ImmTileTensor[dtype, type_of(row_major[I, H1]()), ImmUntrackedOrigin],
-    mw1: MutTileTensor[dtype, type_of(row_major[I, H1]()), MutUntrackedOrigin],
-    vw1: MutTileTensor[dtype, type_of(row_major[I, H1]()), MutUntrackedOrigin],
-    b1: MutTileTensor[dtype, type_of(row_major[H1, 1]()), MutUntrackedOrigin],
-    db1: ImmTileTensor[dtype, type_of(row_major[H1, 1]()), ImmUntrackedOrigin],
-    mb1: MutTileTensor[dtype, type_of(row_major[H1, 1]()), MutUntrackedOrigin],
-    vb1: MutTileTensor[dtype, type_of(row_major[H1, 1]()), MutUntrackedOrigin],
-    w2: MutTileTensor[dtype, type_of(row_major[H1, H2]()), MutUntrackedOrigin],
-    dw2: ImmTileTensor[dtype, type_of(row_major[H1, H2]()), ImmUntrackedOrigin],
-    mw2: MutTileTensor[dtype, type_of(row_major[H1, H2]()), MutUntrackedOrigin],
-    vw2: MutTileTensor[dtype, type_of(row_major[H1, H2]()), MutUntrackedOrigin],
-    b2: MutTileTensor[dtype, type_of(row_major[H2, 1]()), MutUntrackedOrigin],
-    db2: ImmTileTensor[dtype, type_of(row_major[H2, 1]()), ImmUntrackedOrigin],
-    mb2: MutTileTensor[dtype, type_of(row_major[H2, 1]()), MutUntrackedOrigin],
-    vb2: MutTileTensor[dtype, type_of(row_major[H2, 1]()), MutUntrackedOrigin],
-    w3: MutTileTensor[dtype, type_of(row_major[C, H2]()), MutUntrackedOrigin],
-    dw3: ImmTileTensor[dtype, type_of(row_major[C, H2]()), ImmUntrackedOrigin],
-    mw3: MutTileTensor[dtype, type_of(row_major[C, H2]()), MutUntrackedOrigin],
-    vw3: MutTileTensor[dtype, type_of(row_major[C, H2]()), MutUntrackedOrigin],
-    b3: MutTileTensor[dtype, type_of(row_major[C, 1]()), MutUntrackedOrigin],
-    db3: ImmTileTensor[dtype, type_of(row_major[C, 1]()), ImmUntrackedOrigin],
-    mb3: MutTileTensor[dtype, type_of(row_major[C, 1]()), MutUntrackedOrigin],
-    vb3: MutTileTensor[dtype, type_of(row_major[C, 1]()), MutUntrackedOrigin],
+    w1: MutTileTensor[
+        dtype, type_of(row_major[I, H1]()), MutUnsafeUntrackedOrigin
+    ],
+    dw1: ImmTileTensor[
+        dtype, type_of(row_major[I, H1]()), ImmUnsafeUntrackedOrigin
+    ],
+    mw1: MutTileTensor[
+        dtype, type_of(row_major[I, H1]()), MutUnsafeUntrackedOrigin
+    ],
+    vw1: MutTileTensor[
+        dtype, type_of(row_major[I, H1]()), MutUnsafeUntrackedOrigin
+    ],
+    b1: MutTileTensor[
+        dtype, type_of(row_major[H1, 1]()), MutUnsafeUntrackedOrigin
+    ],
+    db1: ImmTileTensor[
+        dtype, type_of(row_major[H1, 1]()), ImmUnsafeUntrackedOrigin
+    ],
+    mb1: MutTileTensor[
+        dtype, type_of(row_major[H1, 1]()), MutUnsafeUntrackedOrigin
+    ],
+    vb1: MutTileTensor[
+        dtype, type_of(row_major[H1, 1]()), MutUnsafeUntrackedOrigin
+    ],
+    w2: MutTileTensor[
+        dtype, type_of(row_major[H1, H2]()), MutUnsafeUntrackedOrigin
+    ],
+    dw2: ImmTileTensor[
+        dtype, type_of(row_major[H1, H2]()), ImmUnsafeUntrackedOrigin
+    ],
+    mw2: MutTileTensor[
+        dtype, type_of(row_major[H1, H2]()), MutUnsafeUntrackedOrigin
+    ],
+    vw2: MutTileTensor[
+        dtype, type_of(row_major[H1, H2]()), MutUnsafeUntrackedOrigin
+    ],
+    b2: MutTileTensor[
+        dtype, type_of(row_major[H2, 1]()), MutUnsafeUntrackedOrigin
+    ],
+    db2: ImmTileTensor[
+        dtype, type_of(row_major[H2, 1]()), ImmUnsafeUntrackedOrigin
+    ],
+    mb2: MutTileTensor[
+        dtype, type_of(row_major[H2, 1]()), MutUnsafeUntrackedOrigin
+    ],
+    vb2: MutTileTensor[
+        dtype, type_of(row_major[H2, 1]()), MutUnsafeUntrackedOrigin
+    ],
+    w3: MutTileTensor[
+        dtype, type_of(row_major[C, H2]()), MutUnsafeUntrackedOrigin
+    ],
+    dw3: ImmTileTensor[
+        dtype, type_of(row_major[C, H2]()), ImmUnsafeUntrackedOrigin
+    ],
+    mw3: MutTileTensor[
+        dtype, type_of(row_major[C, H2]()), MutUnsafeUntrackedOrigin
+    ],
+    vw3: MutTileTensor[
+        dtype, type_of(row_major[C, H2]()), MutUnsafeUntrackedOrigin
+    ],
+    b3: MutTileTensor[
+        dtype, type_of(row_major[C, 1]()), MutUnsafeUntrackedOrigin
+    ],
+    db3: ImmTileTensor[
+        dtype, type_of(row_major[C, 1]()), ImmUnsafeUntrackedOrigin
+    ],
+    mb3: MutTileTensor[
+        dtype, type_of(row_major[C, 1]()), MutUnsafeUntrackedOrigin
+    ],
+    vb3: MutTileTensor[
+        dtype, type_of(row_major[C, 1]()), MutUnsafeUntrackedOrigin
+    ],
     lr: Scalar[dtype],
     inv_bc1: Scalar[dtype],
     inv_bc2: Scalar[dtype],
@@ -3033,75 +3092,51 @@ def adamw_mlp3_kernel[
     if tid < off_b1:
         var r, c = divmod(tid, H1)
         var pn, mn, vn = step_val(
-            rebind[Scalar[dtype]](w1[r, c]),
-            rebind[Scalar[dtype]](dw1[r, c]),
-            rebind[Scalar[dtype]](mw1[r, c]),
-            rebind[Scalar[dtype]](vw1[r, c]),
-            True,
+            w1[r, c], dw1[r, c], mw1[r, c], vw1[r, c], True
         )
-        w1[r, c] = rebind[w1.ElementType](pn)
-        mw1[r, c] = rebind[mw1.ElementType](mn)
-        vw1[r, c] = rebind[vw1.ElementType](vn)
+        w1[r, c] = pn
+        mw1[r, c] = mn
+        vw1[r, c] = vn
     elif tid < off_w2:
         var r = tid - off_b1
         var pn, mn, vn = step_val(
-            rebind[Scalar[dtype]](b1[r, 0]),
-            rebind[Scalar[dtype]](db1[r, 0]),
-            rebind[Scalar[dtype]](mb1[r, 0]),
-            rebind[Scalar[dtype]](vb1[r, 0]),
-            False,
+            b1[r, 0], db1[r, 0], mb1[r, 0], vb1[r, 0], False
         )
-        b1[r, 0] = rebind[b1.ElementType](pn)
-        mb1[r, 0] = rebind[mb1.ElementType](mn)
-        vb1[r, 0] = rebind[vb1.ElementType](vn)
+        b1[r, 0] = pn
+        mb1[r, 0] = mn
+        vb1[r, 0] = vn
     elif tid < off_b2:
         var r, c = divmod(tid - off_w2, H2)
         var pn, mn, vn = step_val(
-            rebind[Scalar[dtype]](w2[r, c]),
-            rebind[Scalar[dtype]](dw2[r, c]),
-            rebind[Scalar[dtype]](mw2[r, c]),
-            rebind[Scalar[dtype]](vw2[r, c]),
-            True,
+            w2[r, c], dw2[r, c], mw2[r, c], vw2[r, c], True
         )
-        w2[r, c] = rebind[w2.ElementType](pn)
-        mw2[r, c] = rebind[mw2.ElementType](mn)
-        vw2[r, c] = rebind[vw2.ElementType](vn)
+        w2[r, c] = pn
+        mw2[r, c] = mn
+        vw2[r, c] = vn
     elif tid < off_w3:
         var r = tid - off_b2
         var pn, mn, vn = step_val(
-            rebind[Scalar[dtype]](b2[r, 0]),
-            rebind[Scalar[dtype]](db2[r, 0]),
-            rebind[Scalar[dtype]](mb2[r, 0]),
-            rebind[Scalar[dtype]](vb2[r, 0]),
-            False,
+            b2[r, 0], db2[r, 0], mb2[r, 0], vb2[r, 0], False
         )
-        b2[r, 0] = rebind[b2.ElementType](pn)
-        mb2[r, 0] = rebind[mb2.ElementType](mn)
-        vb2[r, 0] = rebind[vb2.ElementType](vn)
+        b2[r, 0] = pn
+        mb2[r, 0] = mn
+        vb2[r, 0] = vn
     elif tid < off_b3:
         var r, c = divmod(tid - off_w3, H2)
         var pn, mn, vn = step_val(
-            rebind[Scalar[dtype]](w3[r, c]),
-            rebind[Scalar[dtype]](dw3[r, c]),
-            rebind[Scalar[dtype]](mw3[r, c]),
-            rebind[Scalar[dtype]](vw3[r, c]),
-            True,
+            w3[r, c], dw3[r, c], mw3[r, c], vw3[r, c], True
         )
-        w3[r, c] = rebind[w3.ElementType](pn)
-        mw3[r, c] = rebind[mw3.ElementType](mn)
-        vw3[r, c] = rebind[vw3.ElementType](vn)
+        w3[r, c] = pn
+        mw3[r, c] = mn
+        vw3[r, c] = vn
     else:
         var r = tid - off_b3
         var pn, mn, vn = step_val(
-            rebind[Scalar[dtype]](b3[r, 0]),
-            rebind[Scalar[dtype]](db3[r, 0]),
-            rebind[Scalar[dtype]](mb3[r, 0]),
-            rebind[Scalar[dtype]](vb3[r, 0]),
-            False,
+            b3[r, 0], db3[r, 0], mb3[r, 0], vb3[r, 0], False
         )
-        b3[r, 0] = rebind[b3.ElementType](pn)
-        mb3[r, 0] = rebind[mb3.ElementType](mn)
-        vb3[r, 0] = rebind[vb3.ElementType](vn)
+        b3[r, 0] = pn
+        mb3[r, 0] = mn
+        vb3[r, 0] = vn
 
 
 @inline(.always)

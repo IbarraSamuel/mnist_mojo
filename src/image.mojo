@@ -12,13 +12,13 @@ def print_grayscale[
     dtype: DType, //, charset: String = chars
 ](intensity: Scalar[dtype], mut w: Some[Writer], max_val: Float32 = 255.0):
     comptime charset_max = Float32(charset.byte_length() - 1)
-    var pct = (intensity.cast[DType.float32]() / max_val).clamp(0.0, 1.0)
+    var pct = (intensity.cast[.float32]() / max_val).clamp(0.0, 1.0)
     var index = Int(pct * charset_max)
     w.write(charset[byte=index])
 
 
 def render_ascii_image(
-    pixels: Span[Float32, _],
+    pixels: ImmSpan[Float32, _],
     rows: Int = 28,
     cols: Int = 28,
     normalized: Bool = True,
@@ -33,11 +33,11 @@ def render_ascii_image(
     return out^
 
 
-comptime TrainImage = TrainData[type=DType.uint8, ...]
+comptime TrainImage = TrainData[type=.uint8, ...]
 
 
 struct TrainData[rows: Int, cols: Int, type: DType](
-    HasData, HasLabel, TrivialRegisterPassable, Writable
+    HasData, HasLabel, Sized, TrivialRegisterPassable, Writable
 ):
     comptime dtype = Self.type
     comptime size = Self.cols * Self.rows
